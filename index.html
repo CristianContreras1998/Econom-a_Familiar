@@ -773,11 +773,16 @@ function saldoCuenta(c){
   const gastos = n2(sum(S.gastos.filter(g=>g.cuenta_id===c.id), g=>g.importe));
   const entra  = n2(sum(S.movsCta.filter(m=>m.destino_id===c.id), m=>m.importe));
   const sale   = n2(sum(S.movsCta.filter(m=>m.origen_id===c.id), m=>m.importe));
-  const inicial = n2(c.saldo_inicial);   // puede faltar si no se ha migrado aún
-  const real = n2(c.saldo);
-  const calculado = n2(inicial + entra - sale - gastos);
-  return {inicial, gastos, entra, sale, calculado, real,
-          desfase:n2(real - calculado)};
+  const inicial = n2(c.saldo_inicial);
+  // el saldo vivo sale de los apuntes; en la base de datos lo mantienen los
+  // disparadores de 05-saldos.sql y debería coincidir al céntimo
+  const saldo = n2(inicial + entra - sale - gastos);
+  const guardado = n2(c.saldo);
+  return {inicial, gastos, entra, sale, saldo, guardado,
+          calculado:saldo, real:saldo,
+          descuadreBD:n2(guardado - saldo),
+          banco: c.saldo_banco==null ? null : n2(c.saldo_banco),
+          cuadre: c.ultimo_cuadre || null};
 }
 const cuentaById = id => (S.cuentas||[]).find(c=>c.id===id);
 const optsCuentas = sel => (S.cuentas||[]).map(c=>
@@ -848,7 +853,7 @@ function vResumen(m){
   // ¿llega el dinero de las cuentas de gasto (sin tocar el ahorro) para pagar
   // lo que queda del presupuesto?
   const gasto_ctas=(S.cuentas||[]).filter(x=>(x.tipo||'corriente')!=='ahorro');
-  const disponible=n2(sum(gasto_ctas, x=>x.saldo));
+  const disponible=n2(sum(gasto_ctas, x=>saldoCuenta(x).saldo));
   const pendiente=pendienteMes(m.id);
   const cobertura=n2(disponible - pendiente);
   // comida: presupuesto de la partida contra lo apuntado
@@ -991,14 +996,17 @@ function kpisCuentas(){
       Cuenta</div></div></div>`;
   }
   const ctas=S.cuentas.map(x=>({c:x, ...saldoCuenta(x)}));
-  const total=n2(sum(ctas,x=>x.real));
+  const total=n2(sum(ctas,x=>x.saldo));
   const tipos=Object.fromEntries(TIPOS_CUENTA);
   return `<div class="kpis">
     ${ctas.map(x=>`<div class="kpi"><div class="t">${esc(x.c.nombre)}</div>
-      <div class="v">${eur(x.real)}</div>
-      <div class="xs ${Math.abs(x.desfase)>=0.01?'warn':'mut'}">
-        ${Math.abs(x.desfase)<0.01 ? (tipos[x.c.tipo]||'Cuenta')
-                                   : 'desfase de '+eur(x.desfase)}</div>
+      <div class="v">${eur(x.saldo)}</div>
+      <div class="xs ${Math.abs(x.descuadreBD)>=0.01?'warn':'mut'}">
+        ${Math.abs(x.descuadreBD)>=0.01
+          ? 'revisa: la base de datos dice '+eur(x.guardado)
+          : (tipos[x.c.tipo]||'Cuenta')
+            + (x.cuadre?' · cuadrada el '+x.cuadre.slice(8,10)+'/'+x.cuadre.slice(5,7):'')}
+      </div>
       ${x.c.tipo==='ahorro'
         ? '<div class="xs mut">no se cuenta para cubrir el mes</div>' : ''}
       </div>`).join('')}
@@ -1372,43 +1380,51 @@ function vCuenta(m){
     return;
   }
   const ctas = S.cuentas.map(c=>({c, ...saldoCuenta(c)}));
-  const real = n2(sum(ctas,x=>x.real));
-  const calc = n2(sum(ctas,x=>x.calculado));
-  const desf = n2(real - calc);
+  const real = n2(sum(ctas,x=>x.saldo));
+  const gasto_ctas = ctas.filter(x=>(x.c.tipo||'corriente')!=='ahorro');
+  const disponible = n2(sum(gasto_ctas,x=>x.saldo));
+  const revisar = ctas.filter(x=>Math.abs(x.descuadreBD)>=0.01);
   const pend = m ? pendienteMes(m.id) : 0;
   const cm = m ? calculoMes(m.id) : null;
   const extras = m ? delMes(S.gastos,m.id).filter(g=>g.extra) : [];
-  const prev = n2(real - pend);
+  const prev = n2(disponible - pend);
   const opts = S.categorias.map(x=>`<option value="${x.id}">${esc(x.nombre)}</option>`).join('');
   const movs = S.movsCta.slice().sort((a,b)=>b.fecha.localeCompare(a.fecha)||b.id-a.id);
 
   $('#tCuenta').innerHTML=`
   <div class="kpis">
-    <div class="kpi"><div class="t">Saldo real</div>
+    <div class="kpi"><div class="t">Total en cuentas</div>
       <div class="v">${eur(real)}</div>
       <div class="xs mut">${ctas.length} cuenta${ctas.length===1?'':'s'}</div></div>
-    <div class="kpi"><div class="t">Según los apuntes</div>
-      <div class="v">${eur(calc)}</div>
-      <div class="xs ${Math.abs(desf)>=0.01?'warn':'mut'}">
-        ${Math.abs(desf)<0.01?'cuadrado':'desfase de '+eur(desf)}</div></div>
+    <div class="kpi"><div class="t">Disponible para gastar</div>
+      <div class="v">${eur(disponible)}</div>
+      <div class="xs mut">sin contar el ahorro</div></div>
     <div class="kpi"><div class="t">Queda por pagar</div>
       <div class="v">${eur(pend)}</div>
       <div class="xs mut">de ${MESES[S.mes-1]}, según el presupuesto</div></div>
     <div class="kpi"><div class="t">Previsión a fin de mes</div>
       <div class="v ${prev<0?'bad':'ok'}">${eur(prev)}</div>
-      <div class="xs mut">saldo real − lo que queda por pagar</div></div>
+      <div class="xs mut">disponible − lo que queda por pagar</div></div>
   </div>
+  ${revisar.length?`<div class="avisos"><div class="aviso w">⚠️<div>
+    ${revisar.map(x=>`En <b>${esc(x.c.nombre)}</b> la base de datos guarda
+      ${eur(x.guardado)} y por los apuntes deberían ser ${eur(x.saldo)}.`).join(' ')}
+    Ejecuta <code>select eco_recalcular_saldos();</code> en Supabase para
+    reajustarlo, o comprueba que has ejecutado <code>05-saldos.sql</code>.
+  </div></div></div>`:''}
 
   <div class="card grid">
-    <h2>Cuentas y monederos</h2>
+    <div class="row"><h2>Cuentas y monederos</h2>
+      <button class="gh sm" id="ctCuadrarTodas" style="margin-left:auto">
+        Cuadrar con el banco</button></div>
     <div class="tw"><table class="tarjetas"><thead><tr>
       <th style="min-width:130px">Cuenta</th>
       <th style="min-width:120px">Tipo</th>
       <th class="right" style="width:105px">Punto de partida</th>
       <th class="right">Gastos</th><th class="right">Entradas</th>
-      <th class="right">Salidas</th><th class="right">Según apuntes</th>
-      <th class="right" style="width:105px">Saldo real</th>
-      <th class="right">Desfase</th><th></th><th></th></tr></thead><tbody>
+      <th class="right">Salidas</th>
+      <th class="right" style="width:110px">Saldo actual</th>
+      <th class="right">Último cuadre</th><th></th><th></th></tr></thead><tbody>
       ${ctas.map(x=>`<tr data-c="${x.c.id}">
         <td data-label="Cuenta"><input class="ctNom" value="${esc(x.c.nombre)}"></td>
         <td data-label="Tipo"><select class="ctTipo">${TIPOS_CUENTA.map(([k,t])=>
@@ -1419,33 +1435,32 @@ function vCuenta(m){
         <td class="right mut" data-label="Gastos">−${eur(x.gastos)}</td>
         <td class="right mut" data-label="Entradas">${eur(x.entra)}</td>
         <td class="right mut" data-label="Salidas">−${eur(x.sale)}</td>
-        <td class="right b" data-label="Según apuntes">${eur(x.calculado)}</td>
-        <td data-label="Saldo real"><input class="ctSal right" type="number"
-          step="0.01" value="${x.real}"></td>
-        <td class="right ${Math.abs(x.desfase)<0.01?'ok':(x.desfase<0?'bad':'warn')}"
-          data-label="Desfase">${eur(x.desfase)}</td>
-        <td class="right">${Math.abs(x.desfase)<0.01?'':
-          `<button class="gh sm ctCuadrar" title="Cuadrar la cuenta">Cuadrar</button>`}</td>
+        <td class="right b" data-label="Saldo actual"
+            style="font-size:1.02em">${eur(x.saldo)}</td>
+        <td class="right xs mut" data-label="Último cuadre">${x.cuadre
+          ? x.cuadre.slice(8,10)+'/'+x.cuadre.slice(5,7)+'/'+x.cuadre.slice(2,4)
+            + (x.banco!==null?`<br>con ${eur(x.banco)}`:'')
+          : 'nunca'}</td>
+        <td class="right"><button class="gh sm ctCuadrar"
+          title="Comparar con el banco y apuntar la diferencia">Cuadrar</button></td>
         <td class="right"><button class="dan sm ctDel">✕ Borrar</button></td></tr>`).join('')
-        ||'<tr><td colspan="11" class="sm mut">Añade tu cuenta, tu tarjeta, el '+
+        ||'<tr><td colspan="10" class="sm mut">Añade tu cuenta, tu tarjeta, el '+
           'Pluxee y la cuenta de ahorro.</td></tr>'}
       ${ctas.length>1?`<tr><td class="b">Total</td><td></td>
         <td class="right b" data-label="Punto de partida">${eur(sum(ctas,x=>x.inicial))}</td>
         <td class="right" data-label="Gastos">−${eur(sum(ctas,x=>x.gastos))}</td>
         <td class="right" data-label="Entradas">${eur(sum(ctas,x=>x.entra))}</td>
         <td class="right" data-label="Salidas">−${eur(sum(ctas,x=>x.sale))}</td>
-        <td class="right b" data-label="Según apuntes">${eur(calc)}</td>
-        <td class="right b" data-label="Saldo real">${eur(real)}</td>
-        <td class="right b ${Math.abs(desf)<0.01?'ok':'warn'}"
-          data-label="Desfase">${eur(desf)}</td>
-        <td></td><td></td></tr>`:''}
+        <td class="right b" data-label="Saldo actual">${eur(real)}</td>
+        <td></td><td></td><td></td></tr>`:''}
     </tbody></table></div>
     <div class="row"><button id="ctAdd">+ Añadir cuenta</button></div>
-    <p class="xs mut"><b>Punto de partida</b> es el saldo del que arrancan las
-      cuentas; a partir de ahí la app resta los gastos que apuntes con esa cuenta y
-      suma los ingresos y traspasos. <b>Saldo real</b> es lo que te dice el banco.
-      Si no coinciden, <b>Cuadrar</b> apunta la diferencia: lo que falta entra como
-      «Gasto perdido» del mes y lo que sobra, como un ingreso.</p>
+    <p class="xs mut">El <b>saldo actual</b> se mueve solo: arranca en el punto de
+      partida y cada gasto, ingreso o traspaso que apuntes lo actualiza al momento.
+      No hay que tocarlo a mano. Cuando quieras comprobarlo contra el banco, pulsa
+      <b>Cuadrar</b>: escribes lo que dice el banco y la app apunta la diferencia
+      como «Gasto perdido» si falta dinero, o como un ingreso si sobra. Así el
+      saldo vuelve a coincidir y queda registrado el descuadre.</p>
   </div>
 
   <div class="card grid">
@@ -1520,13 +1535,16 @@ function vCuenta(m){
   <div class="card grid">
     <h2>De dónde sale la previsión</h2>
     <div class="tw"><table><tbody>
-      <tr><td>Saldo real de las cuentas</td><td class="right b">${eur(real)}</td></tr>
+      <tr><td>Disponible en cuentas de gasto</td>
+        <td class="right b">${eur(disponible)}</td></tr>
       <tr><td>Presupuesto de ${MESES[S.mes-1]}</td>
         <td class="right">${eur(cm.presupuesto)}</td></tr>
       <tr><td>Ya apuntado con tickets</td><td class="right">${eur(cm.apuntado)}</td></tr>
       <tr><td>Queda por pagar</td><td class="right b">−${eur(pend)}</td></tr>
       <tr><td class="b">Te quedarían</td>
         <td class="right b ${prev<0?'bad':'ok'}">${eur(prev)}</td></tr>
+      <tr><td class="mut">En el ahorro, aparte</td>
+        <td class="right mut">${eur(n2(real - disponible))}</td></tr>
     </tbody></table></div>
     <p class="xs mut">No incluye los sueldos que aún no hayan entrado. Si cobras a
       final de mes, la previsión se ve peor de lo que es.</p>
@@ -1539,19 +1557,28 @@ function vCuenta(m){
     $('.ctNom',tr).onchange=e=>guardar('cuentas',
       {id:x.c.id, nombre:e.target.value.trim()||'Cuenta'},'id');
     $('.ctTipo',tr).onchange=e=>guardar('cuentas',{id:x.c.id, tipo:e.target.value},'id');
-    $('.ctIni',tr).onchange=e=>guardar('cuentas',
-      {id:x.c.id, saldo_inicial:n2(e.target.value)},'id');
-    $('.ctSal',tr).onchange=e=>guardar('cuentas',
-      {id:x.c.id, saldo:n2(e.target.value), actualizado:new Date().toISOString()},'id');
-    const bt=$('.ctCuadrar',tr); if(bt) bt.onclick=()=>cuadrarCuenta(x);
+    $('.ctIni',tr).onchange=async e=>{
+      // al cambiar el punto de partida hay que recolocar el saldo vivo
+      const nuevo=n2(e.target.value);
+      const salto=n2(nuevo - x.inicial);
+      await guardar('cuentas',{id:x.c.id, saldo_inicial:nuevo,
+        saldo:n2(x.guardado + salto)},'id');
+    };
+    const bt=$('.ctCuadrar',tr); if(bt) bt.onclick=()=>pedirCuadre(x);
     $('.ctDel',tr).onclick=async()=>{
       if(confirm(`¿Borrar "${x.c.nombre}"? Los gastos apuntados se quedan sin cuenta.`))
         await borrar('cuentas',x.c.id);
     };
   });
-  $('#ctAdd').onclick=()=>insertar('cuentas',{hogar_id:S.hogar.id,
-    nombre:'Cuenta nueva', tipo:'corriente', saldo:0, saldo_inicial:0,
-    orden:(S.cuentas.at(-1)?.orden||0)+1, actualizado:new Date().toISOString()});
+  $('#ctAdd').onclick=async()=>{
+    const v=prompt('Saldo que tiene ahora esa cuenta (€):','0');
+    if(v===null) return;
+    const saldo=n2(String(v).replace(',','.'));
+    await insertar('cuentas',{hogar_id:S.hogar.id, nombre:'Cuenta nueva',
+      tipo:'corriente', saldo, saldo_inicial:saldo,
+      orden:(S.cuentas.at(-1)?.orden||0)+1, actualizado:new Date().toISOString()});
+  };
+  $('#ctCuadrarTodas').onclick=()=>cuadrarTodas(ctas);
 
   /* --- ingresos y traspasos --- */
   const hoy=hoyISO();
@@ -1610,19 +1637,64 @@ function vCuenta(m){
   $$('.xDel').forEach(b=>b.onclick=()=>borrar('gastos',+b.dataset.id));
 }
 
-/** Apunta la diferencia entre el saldo real y el calculado.
- *  Si falta dinero, entra como "Gasto perdido" del mes en curso.
- *  Si sobra, entra como un ingreso en esa cuenta. */
-async function cuadrarCuenta(x){
-  const d=x.desfase;
-  if(Math.abs(d)<0.01) return;
+/** Pregunta cuánto dice el banco y cuadra esa cuenta. */
+async function pedirCuadre(x){
+  const v=prompt(`¿Cuánto dice el banco que tienes en "${x.c.nombre}"?\n`+
+    `La app tiene ${eur(x.saldo)}.`, String(x.saldo).replace('.',','));
+  if(v===null) return;
+  const banco=n2(String(v).replace(',','.'));
+  await cuadrarCuenta(x, banco);
+}
+
+/** Cuadra varias cuentas de una pasada. */
+async function cuadrarTodas(ctas){
+  if(!ctas.length) return;
+  const leidos=[];
+  for(const x of ctas){
+    const v=prompt(`${x.c.nombre}: ¿cuánto dice el banco?\n`+
+      `La app tiene ${eur(x.saldo)}. Deja vacío para no tocarla.`,
+      String(x.saldo).replace('.',','));
+    if(v===null) return;                       // cancelar corta el proceso
+    const t=String(v).trim();
+    if(t) leidos.push([x, n2(t.replace(',','.'))]);
+  }
+  const conDif=leidos.filter(([x,b])=>Math.abs(n2(b-x.saldo))>=0.01);
+  if(!conDif.length){
+    for(const [x,b] of leidos) await marcarCuadre(x.c.id, b);
+    await recargar();
+    return toast('Todo cuadrado, sin diferencias');
+  }
+  const resumen=conDif.map(([x,b])=>{
+    const d=n2(b-x.saldo);
+    return `· ${x.c.nombre}: ${d>0?'sobran':'faltan'} ${eur(Math.abs(d))}`;
+  }).join('\n');
+  if(!confirm(`Se apuntarán estas diferencias:\n\n${resumen}\n\n`+
+              `Lo que falte entra como gasto perdido y lo que sobre como ingreso.`))
+    return;
+  for(const [x,b] of leidos) await cuadrarCuenta(x, b, true);
+  await recargar();
+  toast(`${conDif.length} cuenta${conDif.length===1?'':'s'} cuadrada${conDif.length===1?'':'s'}`);
+}
+
+/** Apunta la diferencia entre lo que dice el banco y el saldo de la app.
+ *  Si falta dinero entra como "Gasto perdido" del mes en curso; si sobra,
+ *  como un ingreso. Después el saldo vuelve a coincidir. */
+async function cuadrarCuenta(x, banco, silencioso){
+  const d=n2(banco - x.saldo);
+  await marcarCuadre(x.c.id, banco);
+  if(Math.abs(d)<0.01){
+    if(!silencioso){ await recargar(); toast('La cuenta ya cuadraba'); }
+    return;
+  }
   const hoy=hoyISO();
   if(d>0){
-    if(!confirm(`Sobran ${eur(d)} en "${x.c.nombre}". Se apuntará como un ingreso `+
-                `no registrado. ¿Seguir?`)) return;
-    await insertar('movimientos',{hogar_id:S.hogar.id, fecha:hoy, tipo:'ingreso',
-      origen_id:null, destino_id:x.c.id, importe:n2(d),
-      descripcion:'Cuadre: ingreso no apuntado'});
+    if(!silencioso && !confirm(`Sobran ${eur(d)} en "${x.c.nombre}". Se apuntarán `+
+        `como un ingreso no registrado. ¿Seguir?`)) return;
+    const r=await S.sb.from('movimientos').insert({hogar_id:S.hogar.id, fecha:hoy,
+      tipo:'ingreso', origen_id:null, destino_id:x.c.id, importe:d,
+      descripcion:'Cuadre con el banco'});
+    if(r.error) return fail(r.error);
+    if(!silencioso){ await recargar(); toast('Ingreso de cuadre apuntado'); }
     return;
   }
   const mes = S.meses.find(z=>z.anio===+hoy.slice(0,4) && z.mes===+hoy.slice(5,7))
@@ -1630,13 +1702,21 @@ async function cuadrarCuenta(x){
   if(!mes) return toast('Crea primero el mes para poder apuntar el descuadre', true);
   const cat = catByNom('Gasto perdido') || catByNom('Otros');
   if(!cat) return toast('Falta la categoría "Gasto perdido": ejecuta 04-cuentas.sql', true);
-  if(!confirm(`Faltan ${eur(-d)} en "${x.c.nombre}". Se apuntará como gasto perdido `+
-              `de ${MESES[mes.mes-1]}. ¿Seguir?`)) return;
-  await nuevoGasto({hogar_id:S.hogar.id, mes_id:mes.id, categoria_id:cat.id,
-    semana_id:null, fecha:hoy, importe:n2(-d), comida:null, cuenta_id:x.c.id,
-    monedero:monederoDe(x.c), extra:true,
+  if(!silencioso && !confirm(`Faltan ${eur(-d)} en "${x.c.nombre}". Se apuntarán `+
+      `como gasto perdido de ${MESES[mes.mes-1]}. ¿Seguir?`)) return;
+  const r=await S.sb.from('gastos').insert({hogar_id:S.hogar.id, mes_id:mes.id,
+    categoria_id:cat.id, semana_id:null, fecha:hoy, importe:n2(-d), comida:null,
+    cuenta_id:x.c.id, monedero:monederoDe(x.c), extra:true,
     descripcion:`Descuadre de ${x.c.nombre}`});
-  toast('Descuadre apuntado como gasto perdido');
+  if(r.error) return fail(r.error);
+  if(!silencioso){ await recargar(); toast('Descuadre apuntado como gasto perdido'); }
+}
+
+/** Deja constancia de cuándo y con qué cifra se cuadró la cuenta. */
+async function marcarCuadre(id, banco){
+  const r=await S.sb.from('cuentas').update({saldo_banco:banco,
+    ultimo_cuadre:new Date().toISOString()}).eq('id',id);
+  if(r.error) console.warn('no se pudo guardar el cuadre:', r.error.message);
 }
 
 /* ----------------------------------------------------------- préstamo --- */
@@ -1790,36 +1870,111 @@ function vSubs(){
 }
 
 /* ---------------------------------------------------------- histórico --- */
+/** Ahorro de un mes. Si ese mes hay movimientos en las cuentas de ahorro
+ *  (traspasos que entran, salidas o gastos pagados con ellas), manda la
+ *  variación real: acabar el mes con 1.000 € más es haber ahorrado 1.000 €.
+ *  Si no hay ningún movimiento, se usa la partida presupuestada. */
+function ahorroMes(mesRow, presupuestado){
+  const ids=new Set((S.cuentas||[]).filter(c=>c.tipo==='ahorro').map(c=>c.id));
+  if(!ids.size) return {importe:n2(presupuestado), real:false};
+  const mm=`${mesRow.anio}-${String(mesRow.mes).padStart(2,'0')}`;
+  const enMes=f=>String(f||'').slice(0,7)===mm;
+  const entra=n2(sum(S.movsCta.filter(x=>ids.has(x.destino_id) && enMes(x.fecha)),
+    x=>x.importe));
+  const sale =n2(sum(S.movsCta.filter(x=>ids.has(x.origen_id) && enMes(x.fecha)),
+    x=>x.importe));
+  const gast =n2(sum(S.gastos.filter(g=>ids.has(g.cuenta_id) && enMes(g.fecha)),
+    g=>g.importe));
+  if(!entra && !sale && !gast) return {importe:n2(presupuestado), real:false};
+  return {importe:n2(entra - sale - gast), real:true};
+}
+
+/** Ahorro acumulado anclado al saldo real de la cuenta de ahorro: se toma el
+ *  saldo de hoy y se reconstruye hacia atrás restando lo ahorrado cada mes.
+ *  Así el último punto coincide con lo que dice el banco. */
+function anclaAhorro(filas){
+  const ctas=(S.cuentas||[]).filter(c=>c.tipo==='ahorro');
+  const ancla=ctas.length ? n2(sum(ctas,c=>saldoCuenta(c).saldo)) : null;
+  // el mes de referencia es el de hoy si está en la lista; si no, el último
+  const hoy=hoyISO(), hy=+hoy.slice(0,4), hm=+hoy.slice(5,7);
+  let i=filas.findIndex(f=>f.m.anio===hy && f.m.mes===hm);
+  if(i<0) i=filas.length-1;
+  const hastaAncla=n2(sum(filas.slice(0,i+1), f=>f.ahorro));
+  const base=ancla===null ? 0 : n2(ancla-hastaAncla);
+  return {ancla, base, indice:i, ctas, hastaAncla};
+}
+
 function vHistorico(){
-  const filas=S.meses.map(m=>({m, ...calculoMes(m.id)}));
-  let acum=0;
-  filas.forEach(f=>{ acum=n2(acum+f.ahorro); f.acum=acum; });
+  const filas=S.meses.map(m=>{
+    const c=calculoMes(m.id);
+    const a=ahorroMes(m, c.ahorro);
+    return {m, ...c, ahorro:a.importe, ahorroPresu:c.ahorro,
+            ahorroMov:a.real ? a.importe : null};
+  });
+  const anc=anclaAhorro(filas);
+  // dos acumulados: el del presupuesto y el que cuadra con el banco
+  let acum=anc.base, acumPre=anc.base;
+  filas.forEach(f=>{
+    acum=n2(acum+f.ahorro);           f.acum=acum;
+    acumPre=n2(acumPre+f.ahorroPresu); f.acumPresu=acumPre;
+  });
   const ult=filas.slice(-12);
   const media=ult.length?n2(sum(ult,f=>f.gasto)/ult.length):0;
+  const mesAncla=filas[anc.indice]?.m;
 
   $('#tHistorico').innerHTML=`
   <div class="kpis">
     <div class="kpi"><div class="t">Meses registrados</div><div class="v">${filas.length}</div></div>
     <div class="kpi"><div class="t">Gasto medio (12 m)</div><div class="v">${eur(media)}</div></div>
-    <div class="kpi"><div class="t">Ahorro acumulado</div><div class="v">${eur(acum)}</div></div>
-    <div class="kpi"><div class="t">Gasto total histórico</div>
-      <div class="v">${eur(sum(filas,f=>f.gasto))}</div></div>
+    <div class="kpi"><div class="t">Ahorro acumulado</div>
+      <div class="v">${eur(anc.ancla!==null ? anc.ancla : acum)}</div>
+      <div class="xs mut">${anc.ancla!==null
+        ? 'saldo real de '+esc(anc.ctas.map(c=>c.nombre).join(' + '))
+        : 'suma de lo ahorrado cada mes'}</div></div>
+    <div class="kpi"><div class="t">Ahorro de partida</div>
+      <div class="v">${eur(anc.base)}</div>
+      <div class="xs mut">antes de ${MESES[filas[0].m.mes-1]} ${filas[0].m.anio}</div></div>
+    <div class="kpi"><div class="t">Ahorrado en la app</div>
+      <div class="v">${eur(sum(filas,f=>f.ahorro))}</div>
+      <div class="xs mut">en ${filas.length} meses</div></div>
   </div>
+
+  <div class="card grid">
+    <div class="row"><h2>Ahorro acumulado</h2>
+      <div class="row sm" style="margin-left:auto;gap:.4rem">
+        <label style="margin:0">Ahorro real hoy</label>
+        <input id="hAncla" type="number" step="0.01" style="width:130px"
+               value="${anc.ancla!==null?anc.ancla:''}" placeholder="16874,07"></div></div>
+    <div class="chartbox" style="height:260px"><canvas id="chAhorro"></canvas></div>
+    <p class="xs mut">${anc.ancla!==null
+      ? `La línea se reconstruye hacia atrás desde los <b>${eur(anc.ancla)}</b> que
+         tienes hoy: a ${MESES[(mesAncla?.mes||1)-1]} ${mesAncla?.anio||''} se le resta
+         lo ahorrado cada mes hasta llegar a ${MESES[filas[0].m.mes-1]}
+         ${filas[0].m.anio}. Los <b>${eur(anc.base)}</b> de partida es lo que ya
+         tenías antes de empezar a registrarlo aquí.
+         <br>El ahorro de cada mes es la <b>variación real</b> de la cuenta cuando
+         hay movimientos apuntados (traspasos, o gastos pagados desde el ahorro):
+         acabar el mes con 1.000 € más es haber ahorrado 1.000 €. Los meses sin
+         movimientos usan la partida presupuestada, y en la tabla de abajo tienes
+         las dos cifras una al lado de la otra.`
+      : `Escribe arriba lo que tienes ahorrado de verdad y se creará una cuenta de
+         tipo Ahorro con ese saldo de partida. A partir de ahí la línea se
+         reconstruye hacia atrás para cuadrar con el banco.`}</p>
+  </div>
+
   <div class="card grid"><h2>Presupuesto contra gasto por mes</h2>
     <div class="chartbox" style="height:280px"><canvas id="chMes"></canvas></div></div>
-  <div class="two">
-    <div class="card grid"><h2>Ahorro acumulado</h2>
-      <div class="chartbox" style="height:240px"><canvas id="chAhorro"></canvas></div></div>
-    <div class="card grid"><h2>Reparto del gasto por categoría</h2>
-      <div class="chartbox" style="height:240px"><canvas id="chCats"></canvas></div></div>
-  </div>
   <div class="card grid">
     <div class="row"><h2>Detalle</h2>
       <button class="gh sm" id="hCsv" style="margin-left:auto">Descargar CSV</button></div>
     <div class="tw"><table class="tarjetas"><thead><tr><th>Mes</th>
       <th class="right">Presupuesto</th>
       <th class="right">Gasto</th><th class="right">Desvío</th>
-      <th class="right">Ahorro</th><th class="right">Acumulado</th></tr></thead><tbody>
+      <th class="right" title="La partida de ahorro del presupuesto">Ahorro previsto</th>
+      <th class="right" title="Suma de lo que se acumularía siguiendo el presupuesto">Acum. previsto</th>
+      <th class="right" title="Variación real de la cuenta de ahorro ese mes">Ahorro real</th>
+      <th class="right" title="Acumulado que cuadra con el saldo del banco">Acum. real</th>
+      </tr></thead><tbody>
       ${filas.slice().reverse().map(f=>`<tr>
         <td><a href="#" class="hIr b" data-y="${f.m.anio}" data-m="${f.m.mes}">
           ${MESES[f.m.mes-1]} ${f.m.anio}</a></td>
@@ -1827,9 +1982,26 @@ function vHistorico(){
         <td class="right" data-label="Gasto">${eur(f.gasto)}</td>
         <td class="right ${f.restante<0?'bad':'ok'}" data-label="Desvío">
           ${eur(f.restante)}</td>
-        <td class="right" data-label="Ahorro">${eur(f.ahorro)}</td>
-        <td class="right mut" data-label="Acumulado">${eur(f.acum)}</td></tr>`).join('')}
+        <td class="right" data-label="Ahorro previsto">${eur(f.ahorroPresu)}</td>
+        <td class="right mut" data-label="Acum. previsto">${eur(f.acumPresu)}</td>
+        <td class="right ${f.ahorroMov===null?'mut':(f.ahorroMov<0?'bad':'ok')}"
+            data-label="Ahorro real">${f.ahorroMov===null
+              ? '<span title="Sin movimientos apuntados en la cuenta de ahorro">—</span>'
+              : '<b>'+eur(f.ahorroMov)+'</b>'}</td>
+        <td class="right b" data-label="Acum. real">${eur(f.acum)}</td></tr>`).join('')}
+      <tr><td class="b">Total</td><td></td><td></td><td></td>
+        <td class="right b" data-label="Ahorro previsto">
+          ${eur(sum(filas,f=>f.ahorroPresu))}</td>
+        <td></td>
+        <td class="right b" data-label="Ahorro real">
+          ${eur(sum(filas.filter(f=>f.ahorroMov!==null),f=>f.ahorroMov))}</td>
+        <td></td></tr>
     </tbody></table></div>
+    <p class="xs mut"><b>Ahorro previsto</b> es la partida del presupuesto de ese mes.
+      <b>Ahorro real</b> es lo que de verdad entró o salió de la cuenta de ahorro
+      según los movimientos apuntados; sale en guion si ese mes no hay ninguno.
+      El <b>acumulado real</b> usa el movimiento cuando existe y la previsión cuando
+      no, de modo que el último mes cuadra con el saldo del banco.</p>
   </div>`;
 
   $$('.hIr').forEach(a=>a.onclick=e=>{ e.preventDefault();
@@ -1837,14 +2009,28 @@ function vHistorico(){
     $('#mAnio').value=S.anio; $('#mMes').value=S.mes; render();
     window.scrollTo({top:0,behavior:'smooth'}); });
   $('#hCsv').onclick=()=>descargarCsv(filas);
+  $('#hAncla').onchange=async e=>{
+    const v=n2(e.target.value);
+    if(anc.ctas.length){
+      // se cuadra como cualquier otra cuenta: la diferencia queda apuntada
+      const c=anc.ctas[0];
+      await cuadrarCuenta({c, ...saldoCuenta(c)}, v);
+    }else{
+      await insertar('cuentas',{hogar_id:S.hogar.id, nombre:'Ahorro',
+        tipo:'ahorro', saldo:v, saldo_inicial:v, orden:9,
+        actualizado:new Date().toISOString()});
+      toast('Cuenta de ahorro creada con ese saldo de partida');
+    }
+  };
   lineasMes('chMes',filas);
-  lineaAhorro('chAhorro',filas);
-  donaCats('chCats');
+  lineaAhorro('chAhorro',filas,anc.base);
 }
 function descargarCsv(filas){
-  const cab='anio;mes;presupuesto;gasto;desvio;ahorro;acumulado';
+  const cab='anio;mes;presupuesto;gasto;desvio;ahorro_previsto;acum_previsto;'
+          + 'ahorro_real;acum_real';
   const cuerpo=filas.map(f=>[f.m.anio,f.m.mes,f.presupuesto,f.gasto,f.restante,
-    f.ahorro,f.acum].join(';')).join('\n');
+    f.ahorroPresu,f.acumPresu,(f.ahorroMov===null?'':f.ahorroMov),
+    f.acum].join(';')).join('\n');
   const url=URL.createObjectURL(new Blob(['﻿'+cab+'\n'+cuerpo],
     {type:'text/csv;charset=utf-8'}));
   const a=document.createElement('a');
@@ -1894,23 +2080,15 @@ function lineasMes(id, filas){
       {label:'Ahorro',type:'line',data:filas.map(f=>f.ahorro),borderColor:'#10b981',
        backgroundColor:'#10b981',tension:.3,pointRadius:2}]}});
 }
-function lineaAhorro(id, filas){
-  nuevoChart(id,{type:'line',data:{labels:filas.map(f=>`${MESES[f.m.mes-1].slice(0,3)} ${String(f.m.anio).slice(2)}`),
-    datasets:[{label:'Acumulado',data:filas.map(f=>f.acum),borderColor:'#10b981',
-      backgroundColor:'rgba(16,185,129,.15)',fill:true,tension:.3,pointRadius:0}]}});
-}
-function donaCats(id){
-  const tot=new Map();
-  S.gastos.forEach(g=>tot.set(g.categoria_id, n2((tot.get(g.categoria_id)||0)+ +g.importe)));
-  S.partidas.filter(p=>p.auto_gastado).forEach(p=>{
-    if(!S.gastos.some(g=>g.mes_id===p.mes_id && g.categoria_id===p.categoria_id))
-      tot.set(p.categoria_id, n2((tot.get(p.categoria_id)||0)+ +p.importe));
-  });
-  const filas=[...tot.entries()].map(([id,v])=>({nom:catById(id)?.nombre||'—',v}))
-    .sort((a,b)=>b.v-a.v);
-  nuevoChart(id,{type:'doughnut',data:{labels:filas.map(f=>f.nom),
-    datasets:[{data:filas.map(f=>f.v),backgroundColor:PALETA,borderWidth:0}]},
-    options:{cutout:'58%'}});
+function lineaAhorro(id, filas, base=0){
+  const etq=['partida'].concat(filas.map(f=>
+    `${MESES[f.m.mes-1].slice(0,3)} ${String(f.m.anio).slice(2)}`));
+  const datos=[base].concat(filas.map(f=>f.acum));
+  nuevoChart(id,{type:'line',data:{labels:etq,
+    datasets:[{label:'Ahorro acumulado',data:datos,borderColor:'#10b981',
+      backgroundColor:'rgba(16,185,129,.16)',fill:true,tension:.28,
+      pointRadius:2,pointHoverRadius:5,borderWidth:2.5}]},
+    options:{scales:{y:{beginAtZero:false}}}});
 }
 
 /* =====================================================================
