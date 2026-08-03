@@ -855,6 +855,8 @@ function vResumen(m){
   const gasto_ctas=(S.cuentas||[]).filter(x=>(x.tipo||'corriente')!=='ahorro');
   const disponible=n2(sum(gasto_ctas, x=>saldoCuenta(x).saldo));
   const pendiente=pendienteMes(m.id);
+  // ¿llega el dinero? saldo de las cuentas de gasto − lo que queda por pagar.
+  // Sale en negativo cuando no alcanza.
   const cobertura=n2(disponible - pendiente);
   // comida: presupuesto de la partida contra lo apuntado
   const catCom=catByNom('Comida');
@@ -875,14 +877,16 @@ function vResumen(m){
   ${kpisCuentas()}
   <div class="kpis">
     <div class="kpi"><div class="t">¿Cubro lo que queda?</div>
-      <div class="v ${cobertura<0?'bad':'ok'}">${cobertura<0?'':'+'}${eur(cobertura)}</div>
-      <div class="xs mut">${eur(disponible)} en cuentas de gasto contra
-        ${eur(pendiente)} por pagar</div>
+      <div class="v ${cobertura<0?'bad':'ok'}">${eur(cobertura)}</div>
+      <div class="xs mut">
+        ${gasto_ctas.map(x=>`${esc(x.nombre)} ${eur(saldoCuenta(x).saldo)}`)
+          .join(' + ')} = <b>${eur(disponible)}</b><br>
+        menos <b>${eur(pendiente)}</b> que quedan por pagar</div>
       <div class="bar"><i style="width:${pct(pendiente,disponible)}%;
         background:${cobertura<0?'var(--bad)':colorPct(pendiente,disponible)}"></i></div>
       ${cobertura<0
-        ? `<div class="xs bad" style="margin-top:.3rem">Faltan ${eur(-cobertura)}:
-            recorta el presupuesto o trae dinero del ahorro</div>`
+        ? `<div class="xs bad" style="margin-top:.3rem">No llega: faltan
+            ${eur(-cobertura)}. Recorta el presupuesto o trae dinero del ahorro</div>`
         : `<div class="xs ok" style="margin-top:.3rem">Llega, y sobran
             ${eur(cobertura)}</div>`}
     </div>
@@ -1022,6 +1026,9 @@ function vPresupuesto(m){
   const c=calculoMes(m.id);
   const ahorroAcum=n2(sum(S.meses.filter(x=>x.anio<S.anio ||
       (x.anio===S.anio && x.mes<=S.mes)), x=>calculoMes(x.id).ahorro));
+  // mismo criterio que el resumen: partida por partida, sin compensar entre ellas
+  const pendiente=pendienteMes(m.id);
+  const cubierto=n2(c.presupuesto - pendiente);
   const opts=S.categorias.map(x=>`<option value="${x.id}">${esc(x.nombre)}</option>`).join('');
   $('#tPresupuesto').innerHTML=`
   <div class="kpis">
@@ -1031,10 +1038,12 @@ function vPresupuesto(m){
     <div class="kpi"><div class="t">Gasto del mes</div>
       <div class="v ${c.gasto>c.presupuesto?'bad':''}">${eur(c.gasto)}</div>
       <div class="xs mut">${eur(c.apuntado)} apuntado con tickets</div></div>
-    <div class="kpi"><div class="t">Restante</div>
-      <div class="v ${c.restante<0?'bad':'ok'}">${eur(c.restante)}</div>
-      <div class="bar"><i style="width:${pct(c.gasto,c.presupuesto)}%;
-        background:${colorPct(c.gasto,c.presupuesto)}"></i></div></div>
+    <div class="kpi"><div class="t">Queda por pagar</div>
+      <div class="v">${eur(pendiente)}</div>
+      <div class="xs mut">${celdaPct(cubierto, c.presupuesto)} del presupuesto
+        ya cubierto</div>
+      <div class="bar"><i style="width:${pct(cubierto,c.presupuesto)}%;
+        background:${colorPct(cubierto,c.presupuesto)}"></i></div></div>
     <div class="kpi"><div class="t">Ahorro del mes</div>
       <div class="v">${eur(c.ahorro)}</div>
       <div class="xs mut">acumulado ${eur(ahorroAcum)}</div></div>
@@ -1063,7 +1072,12 @@ function vPresupuesto(m){
     </div>
     <p class="xs mut">Marca <b>Fijo</b> en lo que sabes que se paga entero (alquiler,
       luz, ahorro, cuota del préstamo). Déjalo sin marcar en comida y ocio, donde
-      el control se hace apuntando gastos.</p>
+      el control se hace apuntando gastos.
+      <br><b>Queda por pagar</b> se calcula partida por partida y no compensa entre
+      ellas: pasarse en comida no libera dinero del alquiler, y un gasto sin partida
+      presupuestada no reduce lo que queda por pagar, porque no había nada asignado a
+      él. Es la misma cifra que usa el resumen para decirte si el dinero de las
+      cuentas llega a fin de mes.</p>
   </div>`;
 
   par.forEach(p=>{
