@@ -26,7 +26,7 @@
   --brd2:rgba(13,20,36,.08);
   --sh:0 1px 1px rgba(13,20,36,.04), 0 10px 30px -12px rgba(13,20,36,.22);
   --pri-soft:rgba(79,70,229,.12);
-  --r:20px; --blur:blur(22px) saturate(175%);
+  --r:20px; --blur:blur(22px) saturate(175%); --luz:36%;
 }
 @media (prefers-color-scheme:dark){
   :root{
@@ -37,7 +37,7 @@
     --brd:rgba(255,255,255,.10);
     --brd2:rgba(255,255,255,.07);
     --sh:0 1px 1px rgba(0,0,0,.2), 0 12px 34px -14px rgba(0,0,0,.6);
-    --pri-soft:rgba(139,140,255,.16);
+    --pri-soft:rgba(139,140,255,.16); --luz:58%;
   }
 }
 *{box-sizing:border-box}
@@ -454,6 +454,25 @@ function semanasNaturales(y,m){
   return out;
 }
 function barClase(g,p){ const r=p>0?g/p:0; return r>1?'bad':(r>=.85?'warn':''); }
+/** Color del consumo: ámbar cuando falta mucho, verde al llegar al 100 %,
+ *  rojo si se pasa o si es un gasto sin partida en el presupuesto. */
+function colorPct(g, p){
+  if(p <= 0) return 'var(--bad)';
+  const r = g / p;
+  if(r > 1.0001) return 'var(--bad)';
+  const h = 44 + (145 - 44) * Math.max(0, Math.min(1, r));
+  return `hsl(${h.toFixed(0)} 74% var(--luz))`;
+}
+/** Celda de porcentaje consumido, ya con su color. */
+function celdaPct(g, p){
+  if(p <= 0){
+    return g > 0
+      ? `<b style="color:var(--bad)" title="Gasto sin partida en el presupuesto">sin presup.</b>`
+      : '<span class="mut">—</span>';
+  }
+  const r = g / p * 100;
+  return `<b style="color:${colorPct(g,p)}">${r.toFixed(r >= 100 ? 0 : 1)}%</b>`;
+}
 
 /* =====================================================================
    estado
@@ -819,9 +838,24 @@ function vResumen(m){
   const c=calculoMes(m.id);
   const rep=reparto(m,c.presupuesto);
   const repReal=reparto(m,c.gasto);
-  const ahorroAcum=n2(sum(S.meses.filter(x=>x.anio<S.anio ||
-      (x.anio===S.anio && x.mes<=S.mes)), x=>calculoMes(x.id).ahorro));
   const sem=delMes(S.semanas,m.id);
+  // desvío: lo gastado fuera del presupuesto, o sea los gastos marcados como
+  // extra más los de categorías que no tienen partida este mes
+  const conPartida=new Set(delMes(S.partidas,m.id).map(p=>p.categoria_id));
+  const gm=delMes(S.gastos,m.id);
+  const desvio=n2(sum(gm.filter(g=>g.extra || !conPartida.has(g.categoria_id)),
+    g=>g.importe));
+  // ¿llega el dinero de las cuentas de gasto (sin tocar el ahorro) para pagar
+  // lo que queda del presupuesto?
+  const gasto_ctas=(S.cuentas||[]).filter(x=>(x.tipo||'corriente')!=='ahorro');
+  const disponible=n2(sum(gasto_ctas, x=>x.saldo));
+  const pendiente=pendienteMes(m.id);
+  const cobertura=n2(disponible - pendiente);
+  // comida: presupuesto de la partida contra lo apuntado
+  const catCom=catByNom('Comida');
+  const presComida=n2(sum(delMes(S.partidas,m.id)
+    .filter(p=>p.categoria_id===catCom?.id), p=>p.importe));
+  const gasComida=n2(sum(gm.filter(g=>g.categoria_id===catCom?.id), g=>g.importe));
   const avisos=[];
   c.filas.forEach(f=>{ if(f.presupuesto>0 && f.gasto>f.presupuesto+.004)
     avisos.push(`<b>${esc(f.cat?.nombre||'—')}</b> se ha pasado ${eur(f.gasto-f.presupuesto)}
@@ -833,20 +867,38 @@ function vResumen(m){
     <b>${eur(-c.restante)}</b>`);
 
   $('#tResumen').innerHTML=`
+  ${kpisCuentas()}
   <div class="kpis">
-    <div class="kpi"><div class="t">Presupuesto</div>
+    <div class="kpi"><div class="t">¿Cubro lo que queda?</div>
+      <div class="v ${cobertura<0?'bad':'ok'}">${cobertura<0?'':'+'}${eur(cobertura)}</div>
+      <div class="xs mut">${eur(disponible)} en cuentas de gasto contra
+        ${eur(pendiente)} por pagar</div>
+      <div class="bar"><i style="width:${pct(pendiente,disponible)}%;
+        background:${cobertura<0?'var(--bad)':colorPct(pendiente,disponible)}"></i></div>
+      ${cobertura<0
+        ? `<div class="xs bad" style="margin-top:.3rem">Faltan ${eur(-cobertura)}:
+            recorta el presupuesto o trae dinero del ahorro</div>`
+        : `<div class="xs ok" style="margin-top:.3rem">Llega, y sobran
+            ${eur(cobertura)}</div>`}
+    </div>
+    <div class="kpi"><div class="t">Presupuesto del mes</div>
       <div class="v">${eur(c.presupuesto)}</div>
-      <div class="xs mut">${c.filas.length} categorías</div></div>
-    <div class="kpi"><div class="t">Gasto del mes</div>
-      <div class="v ${c.gasto>c.presupuesto?'bad':''}">${eur(c.gasto)}</div>
-      <div class="xs mut">${eur(c.apuntado)} apuntado con tickets</div></div>
-    <div class="kpi"><div class="t">Restante</div>
-      <div class="v ${c.restante<0?'bad':'ok'}">${eur(c.restante)}</div>
-      <div class="bar"><i class="${barClase(c.gasto,c.presupuesto)}"
-        style="width:${pct(c.gasto,c.presupuesto)}%"></i></div></div>
-    <div class="kpi"><div class="t">Ahorro del mes</div>
-      <div class="v">${eur(c.ahorro)}</div>
-      <div class="xs mut">acumulado ${eur(ahorroAcum)}</div></div>
+      <div class="xs mut">gastado <b>${eur(c.gasto)}</b> ·
+        ${celdaPct(c.gasto, c.presupuesto)}</div>
+      <div class="bar"><i style="width:${pct(c.gasto,c.presupuesto)}%;
+        background:${colorPct(c.gasto,c.presupuesto)}"></i></div></div>
+    <div class="kpi"><div class="t">Desvío fuera del presupuesto</div>
+      <div class="v ${desvio>0?'bad':'ok'}">${desvio>0?'+':''}${eur(desvio)}</div>
+      <div class="xs mut">${desvio>0
+        ? `gastos extraordinarios · ${(desvio/Math.max(1,c.presupuesto)*100).toFixed(1)}%
+           del presupuesto`
+        : 'todo lo gastado estaba presupuestado'}</div></div>
+    <div class="kpi"><div class="t">Comida</div>
+      <div class="v">${eur(gasComida)} <span class="xs mut">de ${eur(presComida)}</span></div>
+      <div class="xs mut">${celdaPct(gasComida, presComida)} consumido ·
+        quedan ${eur(presComida-gasComida)}</div>
+      <div class="bar"><i style="width:${pct(gasComida,presComida)}%;
+        background:${colorPct(gasComida,presComida)}"></i></div></div>
   </div>
 
   ${avisos.length?`<div class="card grid"><h2>Avisos</h2><div class="avisos">
@@ -894,7 +946,8 @@ function vResumen(m){
     <div class="tw"><table class="tarjetas"><thead><tr><th>Categoría</th>
       <th class="right">Presupuesto</th>
       <th class="right">Gasto</th><th class="right">Restante</th>
-      <th style="width:130px">Consumo</th></tr></thead><tbody>
+      <th class="right" style="width:96px">% consumido</th>
+      <th style="width:110px"></th></tr></thead><tbody>
       ${c.filas.map(f=>`<tr>
         <td><span class="b">${esc(f.cat?.nombre||'—')}</span>
           ${f.estimado?'<span class="chip xs" title="No hay tickets apuntados: se cuenta el importe presupuestado">estimado</span>':''}</td>
@@ -902,11 +955,14 @@ function vResumen(m){
         <td class="right" data-label="Gasto">${eur(f.gasto)}</td>
         <td class="right ${f.restante<0?'bad':''}" data-label="Restante">
           ${eur(f.restante)}</td>
-        <td><div class="bar"><i class="${barClase(f.gasto,f.presupuesto)}"
-          style="width:${pct(f.gasto,f.presupuesto)}%"></i></div></td></tr>`).join('')}
+        <td class="right" data-label="% consumido">${celdaPct(f.gasto,f.presupuesto)}</td>
+        <td><div class="bar"><i style="width:${pct(f.gasto,f.presupuesto)}%;
+          background:${colorPct(f.gasto,f.presupuesto)}"></i></div></td></tr>`).join('')}
     </tbody></table></div>
-    <p class="xs mut">Las partidas fijas cuentan como gastadas por su importe; en cuanto
-      apuntas un ticket de esa categoría manda lo apuntado.</p>
+    <p class="xs mut">El porcentaje va de ámbar a verde según te acercas al 100 %, y se
+      pone rojo si te pasas o si es un gasto sin partida en el presupuesto. Las
+      partidas fijas cuentan como gastadas por su importe; en cuanto apuntas un
+      ticket de esa categoría manda lo apuntado.</p>
   </div>`;
 
   $('#repModo').value=m.modo_reparto;
@@ -922,12 +978,59 @@ function vResumen(m){
   dona('chDona', c.filas.filter(f=>f.presupuesto>0));
 }
 
+/** Un KPI por cada cuenta que exista, más el total si hay varias. */
+function kpisCuentas(){
+  if(S.cuentas===null){
+    return `<div class="kpis"><div class="kpi"><div class="t">Saldos</div>
+      <div class="v">—</div><div class="xs warn">falta ejecutar 04-cuentas.sql</div>
+      </div></div>`;
+  }
+  if(!S.cuentas.length){
+    return `<div class="kpis"><div class="kpi"><div class="t">Saldos</div>
+      <div class="v">—</div><div class="xs mut">añade tus cuentas en la pestaña
+      Cuenta</div></div></div>`;
+  }
+  const ctas=S.cuentas.map(x=>({c:x, ...saldoCuenta(x)}));
+  const total=n2(sum(ctas,x=>x.real));
+  const tipos=Object.fromEntries(TIPOS_CUENTA);
+  return `<div class="kpis">
+    ${ctas.map(x=>`<div class="kpi"><div class="t">${esc(x.c.nombre)}</div>
+      <div class="v">${eur(x.real)}</div>
+      <div class="xs ${Math.abs(x.desfase)>=0.01?'warn':'mut'}">
+        ${Math.abs(x.desfase)<0.01 ? (tipos[x.c.tipo]||'Cuenta')
+                                   : 'desfase de '+eur(x.desfase)}</div>
+      ${x.c.tipo==='ahorro'
+        ? '<div class="xs mut">no se cuenta para cubrir el mes</div>' : ''}
+      </div>`).join('')}
+    ${ctas.length>1?`<div class="kpi"><div class="t">Total disponible</div>
+      <div class="v">${eur(total)}</div>
+      <div class="xs mut">${ctas.length} cuentas</div></div>`:''}
+  </div>`;
+}
+
 /* -------------------------------------------------------- presupuesto --- */
 function vPresupuesto(m){
   const par=delMes(S.partidas,m.id);
   const c=calculoMes(m.id);
+  const ahorroAcum=n2(sum(S.meses.filter(x=>x.anio<S.anio ||
+      (x.anio===S.anio && x.mes<=S.mes)), x=>calculoMes(x.id).ahorro));
   const opts=S.categorias.map(x=>`<option value="${x.id}">${esc(x.nombre)}</option>`).join('');
   $('#tPresupuesto').innerHTML=`
+  <div class="kpis">
+    <div class="kpi"><div class="t">Presupuesto</div>
+      <div class="v">${eur(c.presupuesto)}</div>
+      <div class="xs mut">${c.filas.length} categorías · ${par.length} partidas</div></div>
+    <div class="kpi"><div class="t">Gasto del mes</div>
+      <div class="v ${c.gasto>c.presupuesto?'bad':''}">${eur(c.gasto)}</div>
+      <div class="xs mut">${eur(c.apuntado)} apuntado con tickets</div></div>
+    <div class="kpi"><div class="t">Restante</div>
+      <div class="v ${c.restante<0?'bad':'ok'}">${eur(c.restante)}</div>
+      <div class="bar"><i style="width:${pct(c.gasto,c.presupuesto)}%;
+        background:${colorPct(c.gasto,c.presupuesto)}"></i></div></div>
+    <div class="kpi"><div class="t">Ahorro del mes</div>
+      <div class="v">${eur(c.ahorro)}</div>
+      <div class="xs mut">acumulado ${eur(ahorroAcum)}</div></div>
+  </div>
   <div class="card grid">
     <div class="row"><h2>Partidas de ${MESES[S.mes-1]}</h2>
       <span class="chip" style="margin-left:auto">Total ${eur(c.presupuesto)}</span></div>
