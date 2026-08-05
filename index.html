@@ -383,10 +383,12 @@ details>summary{cursor:pointer;font-weight:600;font-size:.84rem;color:var(--mut)
   <section id="tPresupuesto" class="grid hide" style="margin-top:1rem"></section>
   <section id="tGastos" class="grid hide" style="margin-top:1rem"></section>
   <section id="tComida" class="grid hide" style="margin-top:1rem"></section>
+  <section id="tMipresu" class="grid hide" style="margin-top:1rem"></section>
   <section id="tCuenta" class="grid hide" style="margin-top:1rem"></section>
   <section id="tPrestamo" class="grid hide" style="margin-top:1rem"></section>
   <section id="tSubs" class="grid hide" style="margin-top:1rem"></section>
   <section id="tHistorico" class="grid hide" style="margin-top:1rem"></section>
+  <section id="tAnalisis" class="grid hide" style="margin-top:1rem"></section>
 </div>
 </div>
 
@@ -481,6 +483,8 @@ const S = {
   sb:null, user:null, hogar:null,
   personas:[], categorias:[], meses:[], ingresos:[], partidas:[], semanas:[],
   gastos:[], subs:[], prestamos:[], movs:[], cuentas:[], movsCta:[],
+  // lo personal: privado, solo lo ve quien lo escribe (RLS por usuario)
+  miCats:[], miPartidas:[], faltaMio:false,
   anio:null, mes:null, tab:'resumen', charts:{}
 };
 /* =====================================================================
@@ -647,6 +651,14 @@ async function cargarTodo(){
   S.cuentas = cta.error ? null : cta.data;
   S.movsCta = mvc.error ? [] : mvc.data;
   S.faltaCuentas = !!(cta.error || mvc.error);
+  // lo personal (06-fusion.sql). Si aún no está, se avisa en «Mi presupuesto»
+  const [mca, mpa] = await Promise.all([
+    sb.from('mi_categorias').select('*').order('orden'),
+    sb.from('mi_partidas').select('*').order('orden').order('id'),
+  ]);
+  S.miCats     = mca.error ? [] : mca.data;
+  S.miPartidas = mpa.error ? [] : mpa.data;
+  S.faltaMio   = !!(mca.error || mpa.error);
 }
 async function recargar(){ await cargarTodo(); render(); }
 
@@ -684,15 +696,19 @@ const ICO = {
   subs:        SVG('<path d="M4 12a8 8 0 0113.9-5.4"/><path d="M20 12a8 8 0 01-13.9 5.4"/>'
                  + '<path d="M18 3v4h-4M6 21v-4h4"/>'),
   historico:   SVG('<path d="M4 20V11M10 20V4M16 20v-6M22 20H2"/>'),
+  mipresu:     SVG('<circle cx="12" cy="8" r="3.4"/>'
+                 + '<path d="M5 21c0-3.9 3.1-7 7-7s7 3.1 7 7"/>'),
+  analisis:    SVG('<path d="M21 7l-6.5 6.5-3-3L4 18"/><path d="M15 7h6v6"/>'),
   mas:         SVG('<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/>'
                  + '<circle cx="19" cy="12" r="1.6"/>'),
 };
 const TABS=[['resumen','Resumen'],['presupuesto','Presupuesto'],['gastos','Gastos'],
-            ['comida','Comida'],['cuenta','Cuenta'],['prestamo','Préstamo'],
-            ['subs','Suscripciones'],['historico','Histórico']];
+            ['comida','Comida'],['mipresu','Mi presupuesto'],['cuenta','Cuenta'],
+            ['prestamo','Préstamo'],['subs','Suscripciones'],
+            ['historico','Histórico'],['analisis','Análisis']];
 /* En el iPhone: cuatro apartados en la barra inferior y el resto en «Más». */
-const ABAJO = ['resumen','gastos','comida','cuenta'];
-const EN_MAS = ['presupuesto','prestamo','subs','historico'];
+const ABAJO = ['resumen','gastos','mipresu','cuenta'];
+const EN_MAS = ['presupuesto','comida','prestamo','subs','historico','analisis'];
 
 function pintarTabs(){
   const nom = k => TABS.find(t=>t[0]===k)[1];
@@ -752,19 +768,59 @@ function calculoMes(mid){
           apuntado:n2(sum(gas,g=>g.importe)),
           extras:n2(sum(gas.filter(g=>g.extra),g=>g.importe))};
 }
-/** Reparto del presupuesto entre las personas. */
+/** Reparto del presupuesto entre las personas.
+ *  Tres modos:
+ *   · proporcional · cada uno pone en proporción a su sueldo
+ *   · mitades      · a partes iguales
+ *   · manual       · el % de la primera persona (la de orden menor) se escribe
+ *                    a mano en meses.porcentaje; el resto se reparte entre las
+ *                    demás en proporción a su sueldo. Con dos personas, el
+ *                    resto va entero a la segunda.
+ *
+ *  Tres cosas distintas con el dinero de cada uno:
+ *   · reservado · la Pluxee del TRANSPORTE. Sale del sueldo, es de esa persona
+ *     y no llega a la cuenta corriente: se resta de lo que se lleva.
+ *   · pluxee    · la Pluxee de RESTAURANTE. Sale del sueldo de uno pero es
+ *     gasto conjunto aparcado en su tarjeta: no llega a la cuenta, pero cuenta
+ *     como parte de su aportación. Las dos cosas se compensan, así que no
+ *     cambia lo que se lleva; lo que cambia es cuánto transfiere al bote.
+ *   · aporta    · su parte del presupuesto conjunto.
+ *
+ *  De ahí salen tres cifras:
+ *   llega     = sueldo − transporte − pluxee     (lo que entra en la cuenta)
+ *   transfiere= aporta − pluxee                  (lo que mueve de verdad)
+ *   seLleva   = sueldo − transporte − aporta     (lo que le queda)
+ */
 function reparto(mesRow, base){
-  const ing=S.personas.map(p=>({
-    persona:p,
-    importe:n2(S.ingresos.find(i=>i.mes_id===mesRow.id && i.persona_id===p.id)?.importe||0)
-  }));
+  const ing=S.personas.map(p=>{
+    const f=S.ingresos.find(i=>i.mes_id===mesRow.id && i.persona_id===p.id);
+    return {persona:p, importe:n2(f?.importe||0), reservado:n2(f?.reservado||0),
+            pluxee:n2(f?.pluxee||0)};
+  });
   const total=n2(sum(ing,x=>x.importe));
   const prop = mesRow.modo_reparto==='proporcional' && total>0;
+  const pman = mesRow.porcentaje==null ? null : Number(mesRow.porcentaje);
+  const manual = mesRow.modo_reparto==='manual' && pman!=null;
+  const primero = [...ing].sort((a,b)=>
+    (a.persona.orden??99)-(b.persona.orden??99))[0]?.persona.id;
+  const restoSueldos = n2(sum(ing.filter(x=>x.persona.id!==primero),x=>x.importe));
   const filas=ing.map(x=>{
-    const cuota = prop ? x.importe/total : 1/Math.max(1,ing.length);
-    return {...x, cuota, aporta:n2(base*cuota), libre:n2(x.importe - base*cuota)};
+    let cuota;
+    if(manual){
+      cuota = x.persona.id===primero ? pman
+            : (restoSueldos>0 ? (1-pman)*x.importe/restoSueldos
+                              : (1-pman)/Math.max(1,ing.length-1));
+    }else{
+      cuota = prop ? x.importe/total : 1/Math.max(1,ing.length);
+    }
+    const aporta=n2(base*cuota);
+    return {...x, cuota, aporta, libre:n2(x.importe - aporta),
+            seLleva:n2(x.importe - aporta - x.reservado),
+            llega:n2(x.importe - x.reservado - x.pluxee),
+            transfiere:n2(aporta - x.pluxee)};
   });
-  return {filas, totalIngresos:total, proporcional:prop};
+  return {filas, totalIngresos:total, proporcional:prop, manual,
+          porcentaje:pman, primero};
 }
 /** Saldo de una cuenta a partir de sus movimientos:
  *  saldo inicial + ingresos + traspasos recibidos − enviados − gastos.
@@ -802,8 +858,21 @@ function calcPrestamo(p){
   const pagos =n2(sum(mv.filter(m=>m.tipo==='pago'),m=>m.importe));
   const deuda =n2(+p.importe_inicial + cargos - pagos);
   const cuota = p.cuotas_restantes>0 ? n2(deuda/p.cuotas_restantes) : 0;
-  return {mv,cargos,pagos,deuda,cuota};
+  // el dinero de verdad: lo que salió del ahorro y lo que ha vuelto
+  const sacado   = n2(sum((S.movsCta||[]).filter(x=>x.prestamo_id===p.id
+                       && x.tipo==='traspaso'), x=>x.importe));
+  const devuelto = n2(sum((S.movsCta||[]).filter(x=>x.prestamo_id===p.id
+                       && x.tipo==='ingreso'), x=>x.importe));
+  return {mv, cargos, pagos, deuda, cuota, sacado, devuelto,
+          fueraDelAhorro:n2(sacado - devuelto),
+          origen:cuentaById(p.cuenta_origen_id),
+          destino:cuentaById(p.cuenta_destino_id)};
 }
+/** La cuenta de ahorro y la corriente que se usan por defecto al crear uno. */
+const cuentaPorTipo = t => (S.cuentas||[]).find(c=>c.tipo===t
+  && (c.activa===undefined || c.activa));
+const cuentaAhorro    = () => cuentaPorTipo('ahorro');
+const cuentaCorriente = () => cuentaPorTipo('corriente') || (S.cuentas||[])[0];
 const subsActivas = (ref=hoyISO()) =>
   S.subs.filter(s=>s.desde<=ref && (!s.hasta || s.hasta>=ref));
 
@@ -819,24 +888,24 @@ function render(){
   const mesRow=mesActual();
   const nom=`${MESES[S.mes-1]} de ${S.anio}`;
   $('#mvNom').textContent=nom;
-  $('#mesVacio').classList.toggle('hide', !!mesRow
-    || ['historico','subs','prestamo','cuenta'].includes(S.tab));
+  $('#mesVacio').classList.toggle('hide', !!mesRow || SIN_MES.includes(S.tab));
   $('#mvCrear').onclick=()=>crearMes(true);
   $('#mvVacio').onclick=()=>crearMes(false);
   const secs={resumen:'#tResumen',presupuesto:'#tPresupuesto',gastos:'#tGastos',
-    comida:'#tComida',cuenta:'#tCuenta',prestamo:'#tPrestamo',subs:'#tSubs',
-    historico:'#tHistorico'};
+    comida:'#tComida',mipresu:'#tMipresu',cuenta:'#tCuenta',prestamo:'#tPrestamo',
+    subs:'#tSubs',historico:'#tHistorico',analisis:'#tAnalisis'};
   Object.entries(secs).forEach(([k,sel])=>{
-    const on = k===S.tab
-      && (mesRow || ['historico','subs','prestamo','cuenta'].includes(k));
+    const on = k===S.tab && (mesRow || SIN_MES.includes(k));
     $(sel).classList.toggle('hide', !on);
     if(!on) $(sel).innerHTML='';
   });
-  if(!mesRow && !['historico','subs','prestamo','cuenta'].includes(S.tab)) return;
+  if(!mesRow && !SIN_MES.includes(S.tab)) return;
   ({resumen:vResumen,presupuesto:vPresupuesto,gastos:vGastos,comida:vComida,
-    cuenta:vCuenta,prestamo:vPrestamo,subs:vSubs,
-    historico:vHistorico}[S.tab])(mesRow);
+    mipresu:vMipresu,cuenta:vCuenta,prestamo:vPrestamo,subs:vSubs,
+    historico:vHistorico,analisis:vAnalisis}[S.tab])(mesRow);
 }
+/* Apartados que se pueden ver sin que el mes esté creado */
+const SIN_MES = ['historico','subs','prestamo','cuenta','analisis'];
 
 /* ------------------------------------------------------------ resumen --- */
 function vResumen(m){
@@ -919,28 +988,65 @@ function vResumen(m){
       <div class="row"><h2>Quién pone qué</h2>
         <select id="repModo" style="width:auto;margin-left:auto">
           <option value="proporcional">Proporcional al sueldo</option>
-          <option value="mitades">A medias</option></select></div>
+          <option value="mitades">A medias</option>
+          <option value="manual">Porcentaje a mano</option></select></div>
+      ${rep.manual || m.modo_reparto==='manual' ? `<div class="row">
+        <label style="margin:0">Mi porcentaje</label>
+        <input id="repPorc" type="number" step="0.01" inputmode="decimal"
+               style="width:100px" value="${rep.porcentaje==null?''
+                 :(rep.porcentaje*100).toFixed(2)}" placeholder="55,00">
+        <span class="b">%</span>
+        <span class="xs mut">de ${esc(S.personas.find(p=>p.id===rep.primero)
+          ?.nombre||'la primera persona')}; el resto va a cuenta de los demás</span>
+        </div>`:''}
       <div class="tw"><table class="tarjetas"><thead><tr><th>Persona</th>
         <th class="right">Sueldo</th>
+        <th class="right" title="Pluxee de transporte: suyo, no llega a la cuenta">
+          Transporte</th>
+        <th class="right" title="Pluxee de restaurante: gasto conjunto aparcado en su tarjeta">
+          Pluxee comida</th>
         <th class="right">%</th><th class="right">Aporta</th>
-        <th class="right">Le queda</th></tr></thead><tbody>
+        <th class="right">Transfiere</th>
+        <th class="right">Se lleva</th></tr></thead><tbody>
         ${rep.filas.map(f=>`<tr>
-          <td><span class="b">${esc(f.persona.nombre)}</span></td>
-          <td class="right" data-label="Sueldo" style="width:120px">
+          <td><span class="b">${esc(f.persona.nombre)}</span>
+            <div class="xs mut">a la cuenta le llegan ${eur(f.llega)}</div></td>
+          <td class="right" data-label="Sueldo" style="width:112px">
             <input type="number" step="0.01" class="ing" data-p="${f.persona.id}"
                    value="${f.importe||''}" placeholder="0,00"></td>
-          <td class="right" data-label="Porcentaje">${(f.cuota*100).toFixed(1)}%</td>
-          <td class="right b" data-label="Aporta">${eur(f.aporta)}</td>
-          <td class="right ${f.libre<0?'bad':''}" data-label="Le queda">
-            ${eur(f.libre)}</td></tr>`).join('')}
+          <td class="right" data-label="Pluxee transporte" style="width:100px">
+            <input type="number" step="0.01" class="res" data-p="${f.persona.id}"
+                   value="${f.reservado||''}" placeholder="0,00"></td>
+          <td class="right" data-label="Pluxee comida" style="width:100px">
+            <input type="number" step="0.01" class="plx" data-p="${f.persona.id}"
+                   value="${f.pluxee||''}" placeholder="0,00"></td>
+          <td class="right" data-label="Porcentaje">${(f.cuota*100).toFixed(2)}%</td>
+          <td class="right" data-label="Aporta">${eur(f.aporta)}</td>
+          <td class="right b" data-label="Transfiere al bote">
+            ${eur(f.transfiere)}</td>
+          <td class="right ${f.seLleva<0?'bad':''}" data-label="Se lleva">
+            ${eur(f.seLleva)}</td></tr>`).join('')}
         <tr><td class="b">Total</td>
           <td class="right b" data-label="Sueldos">${eur(rep.totalIngresos)}</td>
+          <td class="right b" data-label="Pluxee transporte">
+            ${eur(sum(rep.filas,f=>f.reservado))}</td>
+          <td class="right b" data-label="Pluxee comida">
+            ${eur(sum(rep.filas,f=>f.pluxee))}</td>
           <td></td>
           <td class="right b" data-label="Aportan">${eur(sum(rep.filas,f=>f.aporta))}</td>
-          <td></td></tr>
+          <td class="right b" data-label="Transfieren">
+            ${eur(sum(rep.filas,f=>f.transfiere))}</td>
+          <td class="right b" data-label="Se llevan">
+            ${eur(sum(rep.filas,f=>f.seLleva))}</td></tr>
       </tbody></table></div>
-      <p class="xs mut">Sobre el presupuesto de ${eur(c.presupuesto)}. Según el gasto
-        real (${eur(c.gasto)}) sería:
+      <p class="xs mut">Sobre el presupuesto de ${eur(c.presupuesto)}.
+        <b>Transporte</b> es la Pluxee de cada uno: sale de su sueldo, es suya y
+        no llega a la cuenta, así que se resta de lo que se lleva.
+        <b>Pluxee comida</b> también sale del sueldo de uno, pero es gasto
+        conjunto aparcado en su tarjeta: no llega a la cuenta y a la vez cuenta
+        como parte de su aportación, así que se compensa y no cambia lo que se
+        lleva &mdash; solo baja lo que tiene que <b>transferir</b>.
+        <br>Según el gasto real (${eur(c.gasto)}) se aportaría:
         ${repReal.filas.map(f=>`${esc(f.persona.nombre)} ${eur(f.aporta)}`).join(' · ')}.</p>
     </div>
 
@@ -976,14 +1082,33 @@ function vResumen(m){
 
   $('#repModo').value=m.modo_reparto;
   $('#repModo').onchange=async e=>{
-    await guardar('meses',{id:m.id, modo_reparto:e.target.value},'id');
+    const modo=e.target.value;
+    const fila={id:m.id, modo_reparto:modo};
+    // al pasar a manual sin porcentaje, se propone el proporcional de este mes
+    if(modo==='manual' && m.porcentaje==null){
+      const mio=rep.filas.find(f=>f.persona.id===rep.primero);
+      fila.porcentaje = rep.totalIngresos>0
+        ? Math.round((mio?.importe||0)/rep.totalIngresos*1e6)/1e6 : 0.5;
+    }
+    await guardar('meses',fila,'id');
   };
-  $$('.ing').forEach(inp=>inp.onchange=async()=>{
-    const pid=+inp.dataset.p, importe=n2(inp.value||0);
-    const ex=S.ingresos.find(i=>i.mes_id===m.id && i.persona_id===pid);
-    if(ex) await guardar('ingresos',{id:ex.id,importe},'id');
-    else   await insertar('ingresos',{mes_id:m.id,persona_id:pid,importe});
+  $('#repPorc') && ($('#repPorc').onchange = async e=>{
+    const v=Math.max(0,Math.min(100,Number(e.target.value)||0));
+    await guardar('meses',{id:m.id, porcentaje:Math.round(v*1e4)/1e6},'id');
   });
+  /** Guarda un campo de la fila de ingresos de una persona, creándola si no
+   *  existe todavía. */
+  const salvarIngreso = async (pid, campo, valor) => {
+    const ex=S.ingresos.find(i=>i.mes_id===m.id && i.persona_id===pid);
+    if(ex) await guardar('ingresos',{id:ex.id,[campo]:valor},'id');
+    else   await insertar('ingresos',{mes_id:m.id,persona_id:pid,[campo]:valor});
+  };
+  $$('.ing').forEach(inp=>inp.onchange=()=>
+    salvarIngreso(+inp.dataset.p,'importe',n2(inp.value||0)));
+  $$('.res').forEach(inp=>inp.onchange=()=>
+    salvarIngreso(+inp.dataset.p,'reservado',n2(inp.value||0)));
+  $$('.plx').forEach(inp=>inp.onchange=()=>
+    salvarIngreso(+inp.dataset.p,'pluxee',n2(inp.value||0)));
   dona('chDona', c.filas.filter(f=>f.presupuesto>0));
 }
 
@@ -1020,6 +1145,107 @@ function kpisCuentas(){
   </div>`;
 }
 
+/* ---------------------------------------------------- borrar un mes ------ */
+/** Qué se lleva por delante borrar un mes, para poder avisar antes. */
+function loQueSeBorra(mid){
+  const gas = delMes(S.gastos, mid);
+  const cuotas = gas.filter(g=>g.prestamo_id);
+  return {
+    partidas: delMes(S.partidas, mid).length,
+    ingresos: S.ingresos.filter(i=>i.mes_id===mid).length,
+    semanas:  delMes(S.semanas, mid).length,
+    gastos:   gas.length,
+    importeGastos: n2(sum(gas, g=>g.importe)),
+    mias:     miDelMes(mid).length,
+    cuotas,
+    // los traspasos y nóminas no cuelgan del mes: llevan fecha, así que no se
+    // borran solos. Se avisa de los que caen dentro del mes.
+    movs: (S.movsCta||[]).filter(x=>{
+      const [a,me] = (x.fecha||'').split('-').map(Number);
+      const mm = S.meses.find(z=>z.id===mid);
+      return mm && a===mm.anio && me===mm.mes;
+    }),
+  };
+}
+/** Deshace las cuotas de adelanto apuntadas en el mes: quita el ingreso que
+ *  volvió al ahorro, el apunte de la deuda y devuelve la cuota al contador.
+ *  Si no se hiciera, al borrar el mes el adelanto quedaría descuadrado. */
+async function deshacerCuotasDelMes(cuotas){
+  const porPrestamo = new Map();
+  for(const g of cuotas){
+    porPrestamo.set(g.prestamo_id, (porPrestamo.get(g.prestamo_id)||0)+1);
+    const mov = (S.movsCta||[]).find(x=>x.prestamo_id===g.prestamo_id
+      && x.tipo==='ingreso' && x.fecha===g.fecha
+      && n2(x.importe)===n2(g.importe));
+    if(mov){
+      const r=await S.sb.from('movimientos').delete().eq('id',mov.id);
+      if(r.error) throw r.error;
+    }
+    const pm = S.movs.find(x=>x.prestamo_id===g.prestamo_id && x.tipo==='pago'
+      && x.fecha===g.fecha && n2(x.importe)===n2(g.importe));
+    if(pm){
+      const r=await S.sb.from('prestamo_movimientos').delete().eq('id',pm.id);
+      if(r.error) throw r.error;
+    }
+  }
+  for(const [pid, n] of porPrestamo){
+    const p = S.prestamos.find(x=>x.id===pid);
+    if(!p) continue;
+    const r = await S.sb.from('prestamos')
+      .update({cuotas_restantes:(p.cuotas_restantes||0)+n, cerrado:false})
+      .eq('id',pid);
+    if(r.error) throw r.error;
+  }
+}
+/** Borra el mes entero, con dos confirmaciones: la primera cuenta lo que se va
+ *  a perder y la segunda pide escribir el nombre del mes. */
+async function borrarMes(m){
+  const b = loQueSeBorra(m.id);
+  const nombre = `${MESES[m.mes-1]} ${m.anio}`;
+  const esUltimo = S.meses[S.meses.length-1]?.id === m.id;
+  const lineas = [
+    `Vas a borrar ${nombre} entero. Se van:`,
+    ``,
+    `· ${b.partidas} partida(s) del presupuesto conjunto`,
+    `· ${b.ingresos} sueldo(s) apuntado(s), con su Pluxee y el porcentaje`,
+    `· ${b.semanas} semana(s) de comida`,
+    `· ${b.gastos} gasto(s) apuntado(s), ${eur(b.importeGastos)} en total`,
+    `· ${b.mias} partida(s) de tu presupuesto individual`,
+  ];
+  if(b.gastos) lineas.push(``,
+    `Los gastos se descuentan de los saldos, así que las cuentas volverán a`,
+    `como estaban antes de apuntarlos.`);
+  if(b.cuotas.length) lineas.push(``,
+    `OJO: hay ${b.cuotas.length} cuota(s) de adelanto en este mes.`,
+    `Se deshacen también: el dinero vuelve a salir del ahorro y la cuota`,
+    `se devuelve al contador.`);
+  if(b.movs.length) lineas.push(``,
+    `NO se borran ${b.movs.length} movimiento(s) de dinero con fecha de este mes`,
+    `(nóminas y traspasos): revísalos luego en Cuenta si quieres quitarlos.`);
+  if(!esUltimo) lineas.push(``,
+    `Además, este no es el último mes: los siguientes se quedan como están.`);
+  lineas.push(``, `¿Seguir?`);
+  if(!confirm(lineas.join('\n'))) return;
+
+  const escrito = prompt(`Última comprobación.\n\n`
+    +`Escribe «${MESES[m.mes-1]}» para confirmar que quieres borrarlo:`, '');
+  if(escrito===null) return;
+  if(escrito.trim().toLowerCase() !== MESES[m.mes-1]){
+    return toast('No coincide el nombre del mes: no se ha borrado nada', true);
+  }
+  try{
+    if(b.cuotas.length) await deshacerCuotasDelMes(b.cuotas);
+    // al borrar el mes, la base de datos se lleva en cascada las partidas, los
+    // sueldos, las semanas, los gastos y mis partidas individuales
+    const r = await S.sb.from('meses').delete().eq('id', m.id);
+    if(r.error) throw r.error;
+    await cargarTodo();
+    S.tab = 'resumen';
+    render();
+    toast(`${nombre} borrado`);
+  }catch(e){ fail(e); }
+}
+
 /* -------------------------------------------------------- presupuesto --- */
 function vPresupuesto(m){
   const par=delMes(S.partidas,m.id);
@@ -1030,6 +1256,43 @@ function vPresupuesto(m){
   const pendiente=pendienteMes(m.id);
   const cubierto=n2(c.presupuesto - pendiente);
   const opts=S.categorias.map(x=>`<option value="${x.id}">${esc(x.nombre)}</option>`).join('');
+  // quién paga cuánto de cada partida, con el reparto del mes
+  const rep=reparto(m, c.presupuesto);
+  const quien=rep.filas.sort((a,b)=>
+    (a.persona.orden??99)-(b.persona.orden??99));
+  /** Reparte cada partida entre las personas cuadrando por los dos lados:
+   *   · cada fila suma exactamente su importe
+   *   · cada columna suma exactamente lo que esa persona aporta en el mes
+   *  Se hace por el método de los restos mayores, en céntimos: se reparte a la
+   *  baja y los céntimos que faltan van a las partidas con el decimal más alto.
+   *  Sin esto, redondear fila a fila deja descuadres de un par de céntimos
+   *  contra el total del Resumen. */
+  const partirTodo = importes => {
+    const n = quien.length;
+    const salida = importes.map(()=>new Array(n).fill(0));
+    for(let j=0; j<n-1; j++){
+      const objetivo = Math.round(quien[j].aporta*100);       // céntimos
+      const exactos  = importes.map(v=>n2(v)*100*quien[j].cuota);
+      const base     = exactos.map(x=>Math.floor(x));
+      const orden    = exactos.map((x,i)=>[x-Math.floor(x), i])
+        .sort((a,b)=>b[0]-a[0]).map(x=>x[1]);
+      let resto = objetivo - base.reduce((a,b)=>a+b,0);
+      for(let k=0; resto>0 && orden.length && k<resto+orden.length*2; k++){
+        base[orden[k % orden.length]]++; resto--;
+      }
+      for(let k=0; resto<0 && orden.length && k<orden.length*2; k++){
+        const i = orden[orden.length-1 - (k % orden.length)];
+        if(base[i]>0){ base[i]--; resto++; }
+      }
+      base.forEach((cts,i)=>salida[i][j]=n2(cts/100));
+    }
+    // la última persona se lleva lo que quede de cada partida
+    importes.forEach((v,i)=>{
+      salida[i][n-1] = n2(n2(v) - sum(salida[i].slice(0,n-1)));
+    });
+    return salida;
+  };
+  const reparteFilas = partirTodo(par.map(p=>p.importe));
   $('#tPresupuesto').innerHTML=`
   <div class="kpis">
     <div class="kpi"><div class="t">Presupuesto</div>
@@ -1050,27 +1313,46 @@ function vPresupuesto(m){
   </div>
   <div class="card grid">
     <div class="row"><h2>Partidas de ${MESES[S.mes-1]}</h2>
-      <span class="chip" style="margin-left:auto">Total ${eur(c.presupuesto)}</span></div>
+      <span class="chip" style="margin-left:auto">Total ${eur(c.presupuesto)}</span>
+      <span class="chip">${rep.manual ? 'porcentaje a mano'
+        : (rep.proporcional ? 'proporcional al sueldo' : 'a medias')}</span></div>
     <div class="tw"><table class="tarjetas"><thead><tr>
       <th style="min-width:150px">Concepto</th><th style="min-width:130px">Categoría</th>
       <th class="right" style="width:110px">Importe</th>
+      ${quien.map(f=>`<th class="right" style="width:104px">Pone
+        ${esc(f.persona.nombre)}<br><span class="mut">
+        ${(f.cuota*100).toFixed(2)}%</span></th>`).join('')}
       <th class="right" style="width:90px" title="Cuenta como gastado sin apuntar tickets">Fijo</th>
       <th></th></tr></thead><tbody>
-      ${par.map(p=>`<tr data-id="${p.id}">
+      ${par.map((p,fila)=>`<tr data-id="${p.id}">
         <td data-label="Concepto"><input class="pEt" value="${esc(p.etiqueta)}"></td>
         <td data-label="Categoría"><select class="pCat">${opts}</select></td>
         <td data-label="Importe"><input class="pImp right" type="number" step="0.01"
           value="${p.importe}"></td>
+        ${reparteFilas[fila].map((v,i)=>`<td class="right ${i===0?'b':'mut'}"
+          data-label="Pone ${esc(quien[i].persona.nombre)}">
+          ${eur(v)}</td>`).join('')}
         <td class="right" data-label="Es fijo"><input class="pAuto" type="checkbox"
           ${p.auto_gastado?'checked':''}></td>
         <td class="right"><button class="dan sm pDel">✕ Borrar</button></td></tr>`).join('')}
+      <tr><td class="b">Total</td><td></td>
+        <td class="right b" data-label="Importe">${eur(c.presupuesto)}</td>
+        ${quien.map((f,i)=>`<td class="right ${i===0?'b':'b mut'}"
+          data-label="Pone ${esc(f.persona.nombre)}">${eur(n2(sum(reparteFilas,
+            r=>r[i])))}</td>`).join('')}
+        <td colspan="2"></td></tr>
     </tbody></table></div>
     <div class="row">
       <button id="pAdd">+ Añadir partida</button>
       <button class="gh" id="pCopiar">Copiar partidas del mes anterior</button>
       <button class="gh" id="pSubs">Actualizar partida de suscripciones</button>
+      <button class="dan" id="pBorrarMes" style="margin-left:auto">Borrar
+        ${MESES[S.mes-1]} entero</button>
     </div>
-    <p class="xs mut">Marca <b>Fijo</b> en lo que sabes que se paga entero (alquiler,
+    <p class="xs mut">Las columnas de quién pone qué salen de aplicar el reparto
+      del mes a cada partida. El porcentaje se cambia en
+      <b>Resumen → Quién pone qué</b>.
+      <br>Marca <b>Fijo</b> en lo que sabes que se paga entero (alquiler,
       luz, ahorro, cuota del préstamo). Déjalo sin marcar en comida y ocio, donde
       el control se hace apuntando gastos.
       <br><b>Queda por pagar</b> se calcula partida por partida y no compensa entre
@@ -1099,6 +1381,7 @@ function vPresupuesto(m){
   };
   $('#pCopiar').onclick=()=>copiarPartidas(m);
   $('#pSubs').onclick=()=>volcarSubs(m);
+  $('#pBorrarMes').onclick=()=>borrarMes(m);
 }
 
 async function copiarPartidas(m){
@@ -1153,6 +1436,9 @@ function vGastos(m){
         ${COMIDAS.map(([k,t])=>`<option value="${k}">${t}</option>`).join('')}</select></div>
       <div><label>Sale de</label><select id="gM">${optsCuentas()
         ||'<option value="">— sin cuentas —</option>'}</select></div>
+      <div id="gDestBox" class="hide"><label>Y entra en</label>
+        <select id="gDest">${optsCuentas(cuentaAhorro()?.id)
+        ||'<option value="">— sin cuentas —</option>'}</select></div>
       <div style="grid-column:span 2"><label>Descripción</label>
         <input id="gD" placeholder="Compra semanal, cine…"></div>
       <div style="display:flex;align-items:flex-end"><button id="gAdd">Añadir</button></div>
@@ -1174,9 +1460,13 @@ function vGastos(m){
       <th>Sale de</th><th class="right">Importe</th><th></th></tr></thead><tbody>
       ${gas.length?gas.map(g=>{
         const s=sem.find(x=>x.id===g.semana_id);
+        // si el gasto llevó dinero a otra cuenta, se dice a cuál
+        const mv=(S.movsCta||[]).find(x=>x.gasto_id===g.id);
+        const aDonde=mv ? cuentaById(mv.destino_id) : null;
         return `<tr><td class="sm" data-label="Fecha">${g.fecha.slice(8)}/${g.fecha.slice(5,7)}</td>
         <td data-label="Partida"><span class="b">${esc(catById(g.categoria_id)?.nombre||'—')}</span></td>
         <td class="sm mut">${esc(g.descripcion||'')}
+          ${aDonde?`<span class="chip xs ok">→ ${esc(aDonde.nombre)}</span>`:''}
           ${g.comida?`<span class="chip xs">${COMIDAS.find(c=>c[0]===g.comida)?.[1]||g.comida}</span>`:''}
           ${g.extra?'<span class="chip xs warn">extra</span>':''}
           ${s?`<span class="xs mut">· S${s.numero}</span>`:''}</td>
@@ -1196,9 +1486,15 @@ function vGastos(m){
   const sync=()=>{
     const c=catById(+$('#gC').value);
     const deComida = c?.tipo==='comida';
+    const deAhorro = c?.tipo==='ahorro';
     $('#gCbox').classList.toggle('hide', !deComida);
+    // el ahorro no se gasta: cambia de cuenta, así que se elige el destino
+    $('#gDestBox').classList.toggle('hide', !deAhorro);
     const s=deComida ? semanaDe($('#gF').value, sem) : null;
-    $('#gHint').textContent = deComida
+    $('#gHint').textContent = deAhorro
+      ? 'El ahorro no se gasta: sale de una cuenta y entra en la otra. Se'
+        + ' apunta el gasto y a la vez la entrada en la cuenta de destino.'
+      : deComida
       ? (s ? `Se asignará a la semana ${s.numero}`
              + ` (${s.inicio.slice(8)}–${s.fin.slice(8)}) del control de comida.` : '')
       : 'Solo las partidas de comida entran en el seguimiento semanal.';
@@ -1212,11 +1508,32 @@ function vGastos(m){
     const cat=catById(+$('#gC').value);
     const s=cat?.tipo==='comida' ? semanaDe(fecha,sem) : null;
     const cta=cuentaById(+$('#gM').value);
+    // partida de ahorro: el dinero no se va, cambia de cuenta
+    const deAhorro = cat?.tipo==='ahorro';
+    const dest = deAhorro && $('#gDest') ? cuentaById(+$('#gDest').value) : null;
+    if(deAhorro && dest && cta && dest.id===cta.id)
+      return toast('El ahorro tiene que entrar en una cuenta distinta', true);
+    const desc=$('#gD').value.trim();
     await nuevoGasto({hogar_id:S.hogar.id, mes_id:m.id,
       categoria_id:+$('#gC').value, semana_id:s?s.id:null, fecha, importe,
       comida:(cat?.tipo==='comida' && $('#gComida').value) || null,
       cuenta_id:cta?cta.id:null, monedero:monederoDe(cta),
-      extra:$('#gX').checked, descripcion:$('#gD').value.trim()});
+      extra:$('#gX').checked, descripcion:desc});
+    if(deAhorro && dest){
+      // se busca el gasto recién creado para colgarle la entrada: así, al
+      // borrar el gasto, el movimiento se va con él (on delete cascade)
+      const nuevo=[...S.gastos].filter(g=>g.mes_id===m.id && g.fecha===fecha
+        && n2(g.importe)===importe && g.categoria_id===+$('#gC').value)
+        .sort((a,b)=>b.id-a.id)[0];
+      const r=await S.sb.from('movimientos').insert({hogar_id:S.hogar.id, fecha,
+        tipo:'ingreso', origen_id:null, destino_id:dest.id, importe,
+        gasto_id:nuevo?nuevo.id:null,
+        descripcion:desc||`Ahorro de ${MESES[S.mes-1]}`});
+      if(r.error) return fail(r.error);
+      await recargar();
+      return toast(`${eur(importe)} de ${esc(cta?.nombre||'la cuenta')} a `
+        +`${esc(dest.nombre)}`);
+    }
     toast($('#gX').checked ? 'Gasto extra apuntado' : 'Gasto apuntado');
   };
   $$('.gDel').forEach(b=>b.onclick=()=>borrar('gastos',+b.dataset.id));
@@ -1754,13 +2071,30 @@ function vPrestamo(){
         <div class="kpi"><div class="t">Cuota de este mes</div>
           <div class="v">${eur(c.cuota)}</div>
           <div class="xs mut">deuda ÷ cuotas restantes</div></div>
+        <div class="kpi"><div class="t">Fuera del ahorro</div>
+          <div class="v ${c.fueraDelAhorro>0?'warn':'ok'}">${eur(c.fueraDelAhorro)}</div>
+          <div class="xs mut">${c.sacado
+            ? `salieron ${eur(c.sacado)} y han vuelto ${eur(c.devuelto)}`
+            : 'el dinero se movió fuera de la app'}</div>
+          ${c.sacado?`<div class="bar"><i style="width:${pct(c.devuelto,c.sacado)}%;
+            background:${colorPct(c.devuelto,c.sacado)}"></i></div>`:''}</div>
+      </div>
+      <div class="row sm">
+        <label style="margin:0">Sale de</label>
+        <select class="prOrigen" style="width:auto">${optsCuentas(p.cuenta_origen_id)}</select>
+        <label style="margin:0">y entra en</label>
+        <select class="prDestino" style="width:auto">${optsCuentas(p.cuenta_destino_id)}</select>
       </div>
       ${p.notas?`<p class="xs mut">${esc(p.notas)}</p>`:''}
       <div class="row">
-        <button class="prPagar sm">Registrar pago de ${eur(c.cuota)}</button>
-        <button class="gh sm prCargo">Añadir cargo</button>
+        <button class="prPagar sm">Devolver cuota de ${eur(c.cuota)}</button>
+        <button class="gh sm prCargo">Sacar más dinero</button>
         <button class="gh sm prLlevar">Llevar la cuota al presupuesto del mes</button>
       </div>
+      <p class="xs mut">Al devolver una cuota se apunta un gasto de
+        ${eur(c.cuota)} en <b>${esc(c.destino?.nombre||'la cuenta corriente')}</b>
+        y entra ese mismo dinero en <b>${esc(c.origen?.nombre||'el ahorro')}</b>.
+        Así la cuota cuenta en el presupuesto del mes y el ahorro se recompone.</p>
       <details><summary>Movimientos (${c.mv.length})</summary>
         <div class="tw"><table class="tarjetas"><thead><tr><th>Fecha</th><th>Tipo</th>
           <th>Descripción</th><th class="right">Importe</th><th></th></tr></thead><tbody>
@@ -1775,12 +2109,21 @@ function vPrestamo(){
     </div>`;
   }).join('')}
   <div class="card grid">
-    <h2>Nuevo préstamo</h2>
+    <h2>Sacar dinero del ahorro</h2>
+    <p class="mut sm">Para un desembolso grande: el dinero sale del ahorro de una
+      vez y se devuelve a plazos. Al crearlo se hace el traspaso.</p>
     <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
-      <div><label>Nombre</label><input id="npNom" placeholder="Sofá, viaje…"></div>
-      <div><label>Importe</label><input id="npImp" type="number" step="0.01"></div>
-      <div><label>Cuotas</label><input id="npCuo" type="number" min="1" value="6"></div>
-      <div style="display:flex;align-items:flex-end"><button id="npAdd">Crear</button></div>
+      <div><label>Para qué</label><input id="npNom" placeholder="Sofá, viaje…"></div>
+      <div><label>Importe</label><input id="npImp" type="number" step="0.01"
+        inputmode="decimal"></div>
+      <div><label>En cuántas cuotas</label>
+        <input id="npCuo" type="number" min="1" value="6"></div>
+      <div><label>Sale de</label>
+        <select id="npOri">${optsCuentas(cuentaAhorro()?.id)}</select></div>
+      <div><label>Entra en</label>
+        <select id="npDes">${optsCuentas(cuentaCorriente()?.id)}</select></div>
+      <div style="display:flex;align-items:flex-end"><button id="npAdd">Crear y
+        traspasar</button></div>
     </div>
   </div>`;
 
@@ -1793,21 +2136,71 @@ function vPrestamo(){
       if(!confirm(`¿Borrar el préstamo "${p.nombre}" y sus movimientos?`)) return;
       await borrar('prestamos',p.id);
     };
+    $('.prOrigen',box).onchange=e=>guardar('prestamos',
+      {id:p.id, cuenta_origen_id:+e.target.value},'id');
+    $('.prDestino',box).onchange=e=>guardar('prestamos',
+      {id:p.id, cuenta_destino_id:+e.target.value},'id');
+    /* Devolver una cuota mueve dinero de verdad:
+         · un gasto en la cuenta corriente, en la categoría del préstamo, para
+           que la cuota cuente en el presupuesto del mes
+         · un ingreso en el ahorro por el mismo importe
+       No se hace un traspaso porque entonces la partida del presupuesto se
+       quedaría pendiente para siempre. */
     $('.prPagar',box).onclick=async()=>{
-      if(c.cuota<=0) return toast('No hay cuota que pagar', true);
-      await insertar('prestamo_movimientos',{prestamo_id:p.id, fecha:hoyISO(),
-        tipo:'pago', importe:c.cuota, descripcion:`Cuota ${MESES[S.mes-1]} ${S.anio}`});
-      await S.sb.from('prestamos').update({cuotas_restantes:
-        Math.max(0,p.cuotas_restantes-1)}).eq('id',p.id);
-      await recargar(); toast('Pago registrado');
+      if(c.cuota<=0) return toast('No hay cuota que devolver', true);
+      const m=mesActual();
+      if(!m) return toast('Crea primero el mes para apuntar la cuota', true);
+      const cat=catByNom('Prestamo')||catByNom('Préstamo');
+      if(!cat) return toast('Falta la categoría del préstamo', true);
+      const desc=`Cuota ${p.nombre} · ${MESES[S.mes-1]} ${S.anio}`;
+      if(!confirm(`Se va a apuntar:\n`
+        +`· gasto de ${eur(c.cuota)} en ${c.destino?.nombre||'la cuenta corriente'}\n`
+        +`· entrada de ${eur(c.cuota)} en ${c.origen?.nombre||'el ahorro'}\n`
+        +`· una cuota menos (quedarían ${Math.max(0,p.cuotas_restantes-1)})\n\n`
+        +`¿Seguir?`)) return;
+      try{
+        const g=await S.sb.from('gastos').insert({hogar_id:S.hogar.id, mes_id:m.id,
+          categoria_id:cat.id, fecha:hoyISO(), importe:c.cuota,
+          cuenta_id:p.cuenta_destino_id, prestamo_id:p.id, descripcion:desc});
+        if(g.error) throw g.error;
+        if(p.cuenta_origen_id){
+          const mo=await S.sb.from('movimientos').insert({hogar_id:S.hogar.id,
+            fecha:hoyISO(), tipo:'ingreso', origen_id:null,
+            destino_id:p.cuenta_origen_id, importe:c.cuota, prestamo_id:p.id,
+            descripcion:desc});
+          if(mo.error) throw mo.error;
+        }
+        const pm=await S.sb.from('prestamo_movimientos').insert({prestamo_id:p.id,
+          fecha:hoyISO(), tipo:'pago', importe:c.cuota, descripcion:desc});
+        if(pm.error) throw pm.error;
+        const quedan=Math.max(0,p.cuotas_restantes-1);
+        const up=await S.sb.from('prestamos').update({cuotas_restantes:quedan,
+          cerrado: quedan===0 && n2(c.deuda - c.cuota) <= 0.004}).eq('id',p.id);
+        if(up.error) throw up.error;
+        await recargar();
+        toast(quedan===0 ? 'Última cuota: adelanto devuelto' : 'Cuota devuelta');
+      }catch(e){ fail(e); }
     };
+    /* Sacar más dinero del ahorro: sube la deuda y hace el traspaso. */
     $('.prCargo',box).onclick=async()=>{
-      const v=prompt('Importe del nuevo cargo (€):'); if(v===null) return;
-      const imp=n2(v.replace(',','.')); if(!imp) return;
+      const v=prompt('¿Cuánto más sacas del ahorro? (€):'); if(v===null) return;
+      const imp=n2(String(v).replace(',','.')); if(!imp) return;
       const d=prompt('Concepto:','')||'';
-      await insertar('prestamo_movimientos',{prestamo_id:p.id, fecha:hoyISO(),
-        tipo:'cargo', importe:imp, descripcion:d});
-      toast('Cargo añadido: la cuota se recalcula sola');
+      const desc=(d||'Más dinero de '+p.nombre).slice(0,120);
+      try{
+        const pm=await S.sb.from('prestamo_movimientos').insert({prestamo_id:p.id,
+          fecha:hoyISO(), tipo:'cargo', importe:imp, descripcion:desc});
+        if(pm.error) throw pm.error;
+        if(p.cuenta_origen_id && p.cuenta_destino_id){
+          const mo=await S.sb.from('movimientos').insert({hogar_id:S.hogar.id,
+            fecha:hoyISO(), tipo:'traspaso', origen_id:p.cuenta_origen_id,
+            destino_id:p.cuenta_destino_id, importe:imp, prestamo_id:p.id,
+            descripcion:desc});
+          if(mo.error) throw mo.error;
+        }
+        await recargar();
+        toast('Sacados '+eur(imp)+': la cuota se recalcula sola');
+      }catch(e){ fail(e); }
     };
     $('.prLlevar',box).onclick=async()=>{
       const m=mesActual();
@@ -1826,10 +2219,32 @@ function vPrestamo(){
   $('#npAdd').onclick=async()=>{
     const nombre=$('#npNom').value.trim(), imp=n2($('#npImp').value),
           cuo=parseInt($('#npCuo').value)||1;
-    if(!nombre||!imp) return toast('Pon nombre e importe', true);
-    await insertar('prestamos',{hogar_id:S.hogar.id, nombre, importe_inicial:imp,
-      alta:hoyISO(), cuotas_restantes:cuo});
-    toast('Préstamo creado');
+    if(!nombre||!imp) return toast('Pon para qué es y el importe', true);
+    const ori=$('#npOri').value ? +$('#npOri').value : null;
+    const des=$('#npDes').value ? +$('#npDes').value : null;
+    const nOri=cuentaById(ori)?.nombre||'—', nDes=cuentaById(des)?.nombre||'—';
+    if(ori && des && ori===des)
+      return toast('El origen y el destino no pueden ser la misma cuenta', true);
+    if(ori && des && !confirm(`Se van a sacar ${eur(imp)} de ${nOri} y meter en `
+      +`${nDes}, para devolverlos en ${cuo} cuota(s) de `
+      +`${eur(n2(imp/Math.max(1,cuo)))}.\n\n¿Seguir?`)) return;
+    try{
+      const r=await S.sb.from('prestamos').insert({hogar_id:S.hogar.id, nombre,
+        importe_inicial:imp, alta:hoyISO(), cuotas_restantes:cuo,
+        cuenta_origen_id:ori, cuenta_destino_id:des}).select().single();
+      if(r.error) throw r.error;
+      if(ori && des){
+        const mo=await S.sb.from('movimientos').insert({hogar_id:S.hogar.id,
+          fecha:hoyISO(), tipo:'traspaso', origen_id:ori, destino_id:des,
+          importe:imp, prestamo_id:r.data.id,
+          descripcion:`Adelanto del ahorro · ${nombre}`});
+        if(mo.error) throw mo.error;
+      }
+      await recargar();
+      $('#npNom').value=''; $('#npImp').value='';
+      toast(ori&&des ? `${eur(imp)} traspasados de ${nOri} a ${nDes}`
+                     : 'Adelanto creado, sin mover dinero');
+    }catch(e){ fail(e); }
   };
 }
 
@@ -2106,6 +2521,424 @@ function lineaAhorro(id, filas, base=0){
 }
 
 /* =====================================================================
+   MI PRESUPUESTO · privado. Vive en mi_partidas, con RLS por usuario: nadie
+   más del hogar lo ve, aunque comparta el mismo proyecto de Supabase.
+   ===================================================================== */
+const miDelMes  = mid => S.miPartidas.filter(p=>p.mes_id===mid);
+const miCatById = id => S.miCats.find(c=>c.id===id);
+const miCatNom  = id => miCatById(id)?.nombre || 'Sin categoría';
+const optsMiCats = sel => S.miCats.map(c=>
+  `<option value="${c.id}"${c.id===sel?' selected':''}>${esc(c.nombre)}</option>`).join('');
+const barraMia = (g,p) => `<div class="bar"><i style="width:${pct(g,p)}%;
+  background:${colorPct(g,p)}"></i></div>`;
+
+/** Presupuesto individual del mes: total, abonado, pendiente y por categoría. */
+function calculoMio(mid){
+  const filas = miDelMes(mid).map(p=>({...p, importe:n2(p.importe),
+    abonado:n2(p.abonado), pendiente:n2(+p.importe - +p.abonado)}));
+  const presupuesto = n2(sum(filas,p=>p.importe));
+  const abonado     = n2(sum(filas,p=>p.abonado));
+  const cats = new Map();
+  filas.forEach(p=>{
+    const k=p.categoria_id ?? 0;
+    if(!cats.has(k)) cats.set(k,{cat:miCatById(p.categoria_id),
+      nombre:miCatNom(p.categoria_id), presupuesto:0, abonado:0, n:0});
+    const c=cats.get(k);
+    c.presupuesto=n2(c.presupuesto+p.importe);
+    c.abonado=n2(c.abonado+p.abonado); c.n++;
+  });
+  return {filas, presupuesto, abonado, pendiente:n2(presupuesto-abonado),
+    ahorro:n2(sum(filas.filter(p=>miCatById(p.categoria_id)?.tipo==='ahorro'),
+                  p=>p.importe)),
+    porCat:[...cats.values()].map(c=>({...c, pendiente:n2(c.presupuesto-c.abonado)}))
+      .sort((a,b)=>(a.cat?.orden??999)-(b.cat?.orden??999))};
+}
+/** Lo que me llevo a la cuenta este mes, según el reparto del conjunto. */
+function loQueMeLlevo(m){
+  const c=calculoMes(m.id);
+  const rep=reparto(m, c.presupuesto);
+  const mio=rep.filas.find(f=>f.persona.id===rep.primero) || rep.filas[0];
+  return {rep, mio, aporta:n2(mio?.aporta||0), cobrado:n2(mio?.importe||0),
+          reservado:n2(mio?.reservado||0), seLleva:n2(mio?.seLleva||0),
+          conjunto:c.presupuesto};
+}
+
+function vMipresu(m){
+  if(S.faltaMio){
+    $('#tMipresu').innerHTML=`<div class="card grid"><h2>Falta un paso en
+      Supabase</h2><p class="mut sm">Ejecuta <code>06-fusion.sql</code> y luego
+      <code>07-individual.sql</code> en el SQL Editor para crear tu presupuesto
+      individual.</p></div>`;
+    return;
+  }
+  const iv = calculoMio(m.id);
+  const ll = loQueMeLlevo(m);
+  const filas = [...iv.filas].sort((a,b)=>(a.dia??99)-(b.dia??99)
+    || (a.orden??999)-(b.orden??999) || a.id-b.id);
+  const sobra = n2(ll.seLleva - iv.presupuesto);
+
+  $('#tMipresu').innerHTML = `
+  <div class="kpis">
+    <div class="kpi"><div class="t">Me llevo a mi cuenta</div>
+      <div class="v ${ll.seLleva<0?'bad':'ok'}">${eur(ll.seLleva)}</div>
+      <div class="xs mut">${eur(ll.cobrado)} cobrado − ${eur(ll.aporta)} al
+        conjunto${ll.reservado?`<br>y de ahí ${eur(ll.reservado)} ya están en la
+        Pluxee`:''}</div></div>
+    <div class="kpi"><div class="t">Presupuestado</div>
+      <div class="v">${eur(iv.presupuesto)}</div>
+      <div class="xs mut">${filas.length} partidas</div></div>
+    <div class="kpi"><div class="t">Ya abonado</div>
+      <div class="v">${eur(iv.abonado)}</div>
+      <div class="xs mut">${celdaPct(iv.abonado,iv.presupuesto)} del
+        presupuesto</div>
+      ${barraMia(iv.abonado, iv.presupuesto)}</div>
+    <div class="kpi"><div class="t">Me queda por pagar</div>
+      <div class="v ${iv.pendiente>0?'warn':'ok'}">${eur(iv.pendiente)}</div>
+      <div class="xs mut">${filas.filter(p=>p.pendiente>0.004).length} partidas
+        sin cerrar</div></div>
+    <div class="kpi"><div class="t">Me sobra del mes</div>
+      <div class="v ${sobra<0?'bad':'ok'}">${eur(sobra)}</div>
+      <div class="xs mut">lo que me llevo menos mi presupuesto
+        ${iv.ahorro?`<br>de los que ${eur(iv.ahorro)} van a ahorro`:''}</div></div>
+  </div>
+
+  <div class="card grid">
+    <div class="row"><h2>Mi presupuesto de ${MESES[S.mes-1]} de ${S.anio}</h2>
+      <button class="gh sm" id="ivCopiar" style="margin-left:auto">Traer fijas del
+        mes anterior</button>
+      <button class="sm" id="ivNueva">Añadir partida</button></div>
+    <div class="tw"><table class="tarjetas"><thead><tr>
+      <th style="width:52px">Día</th><th>Partida</th>
+      <th style="width:150px">Categoría</th>
+      <th class="right" style="width:112px">Presupuestado</th>
+      <th class="right" style="width:104px">Abonado</th>
+      <th class="right" style="width:104px">Pendiente</th>
+      <th class="right" style="width:80px">%</th>
+      <th style="width:52px">Fija</th>
+      <th style="width:130px"></th></tr></thead><tbody>
+      ${filas.map(p=>`<tr data-id="${p.id}">
+        <td data-label="Día"><input type="number" min="1" max="31" class="qDia"
+             value="${p.dia??''}" placeholder="—" style="width:56px"></td>
+        <td data-label="Partida"><input class="qCon" value="${esc(p.concepto)}"></td>
+        <td data-label="Categoría">
+          <select class="qCat">${optsMiCats(p.categoria_id)}</select></td>
+        <td class="right" data-label="Presupuestado"><input type="number" step="0.01"
+             inputmode="decimal" class="qImp num right" value="${p.importe}"></td>
+        <td class="right" data-label="Abonado"><input type="number" step="0.01"
+             inputmode="decimal" class="qAbo num right" value="${p.abonado}"></td>
+        <td class="right ${p.pendiente>0.004?'warn':''}" data-label="Pendiente">
+          ${eur(p.pendiente)}</td>
+        <td class="right" data-label="Abonado %">
+          ${celdaPct(p.abonado,p.importe)}</td>
+        <td data-label="Fija"><input type="checkbox" class="qFijo"
+             ${p.fijo?'checked':''}></td>
+        <td class="right">
+          ${p.pendiente>0.004
+            ? `<button class="sm gh qTodo">Abonar ${eur(p.pendiente)}</button>`
+            : '<span class="chip ok">al día</span>'}
+          <button class="sm dan qDel" title="Borrar">✕</button></td></tr>`).join('')}
+      <tr><td></td><td class="b">Total</td><td></td>
+        <td class="right b" data-label="Presupuestado">${eur(iv.presupuesto)}</td>
+        <td class="right b" data-label="Abonado">${eur(iv.abonado)}</td>
+        <td class="right b" data-label="Pendiente">${eur(iv.pendiente)}</td>
+        <td class="right b" data-label="Abonado %">
+          ${celdaPct(iv.abonado,iv.presupuesto)}</td>
+        <td colspan="2"></td></tr>
+    </tbody></table></div>
+    <p class="xs mut">«Fija» marca lo que se repite cada mes: es lo que trae el
+      botón de arriba, con el abonado a cero. Una partida que no te cobran todos
+      los meses pero quieres tener delante: márcala fija y déjala a 0.</p>
+  </div>
+
+  ${iv.porCat.length?`<div class="card grid">
+    <h2>Por categoría</h2>
+    <div class="tw"><table class="tarjetas"><thead><tr><th>Categoría</th>
+      <th class="right">Presupuestado</th><th class="right">Abonado</th>
+      <th class="right">Pendiente</th><th class="right" style="width:80px">%</th>
+      <th style="width:120px"></th></tr></thead><tbody>
+      ${iv.porCat.map(c=>`<tr>
+        <td><span class="b">${esc(c.nombre)}</span>
+          <span class="xs mut"> ${c.n}</span></td>
+        <td class="right" data-label="Presupuestado">${eur(c.presupuesto)}</td>
+        <td class="right" data-label="Abonado">${eur(c.abonado)}</td>
+        <td class="right ${c.pendiente>0?'warn':''}" data-label="Pendiente">
+          ${eur(c.pendiente)}</td>
+        <td class="right" data-label="Abonado %">
+          ${celdaPct(c.abonado,c.presupuesto)}</td>
+        <td>${barraMia(c.abonado,c.presupuesto)}</td></tr>`).join('')}
+    </tbody></table></div></div>`:''}`;
+
+  $('#ivNueva').onclick = ()=>insertar('mi_partidas',{mes_id:m.id,
+    concepto:'Nueva partida', categoria_id:S.miCats[0]?.id, importe:0, abonado:0,
+    orden:(filas.length+1)*10});
+  $('#ivCopiar').onclick = async ()=>{
+    const prev=mesPrevio(S.anio,S.mes);
+    if(!prev) return toast('No hay mes anterior', true);
+    const ya=new Set(filas.map(p=>p.concepto.toLowerCase()));
+    const nuevas=miDelMes(prev.id).filter(p=>p.fijo
+        && !ya.has(p.concepto.toLowerCase()))
+      .map(p=>({mes_id:m.id, categoria_id:p.categoria_id, concepto:p.concepto,
+                importe:p.importe, abonado:0, dia:p.dia, fijo:true, orden:p.orden}));
+    if(!nuevas.length) return toast('No hay nada nuevo que traer');
+    await insertar('mi_partidas', nuevas);
+    toast(`${nuevas.length} partidas traídas`);
+  };
+  const campoQ = (sel, campo, transf=v=>v) => $$(sel).forEach(el=>el.onchange=()=>{
+    const id=+el.closest('tr').dataset.id;
+    guardar('mi_partidas',{id,[campo]:
+      transf(el.type==='checkbox'?el.checked:el.value)},'id');
+  });
+  campoQ('.qCon','concepto', v=>String(v).trim()||'Sin concepto');
+  campoQ('.qCat','categoria_id', v=>+v);
+  campoQ('.qImp','importe', v=>n2(v));
+  campoQ('.qAbo','abonado', v=>n2(v));
+  campoQ('.qDia','dia', v=>v===''?null:Math.max(1,Math.min(31,+v)));
+  campoQ('.qFijo','fijo');
+  $$('.qTodo').forEach(b=>b.onclick=()=>{
+    const id=+b.closest('tr').dataset.id;
+    const p=S.miPartidas.find(x=>x.id===id);
+    guardar('mi_partidas',{id, abonado:n2(p.importe)},'id');
+  });
+  $$('.qDel').forEach(b=>b.onclick=()=>{
+    const id=+b.closest('tr').dataset.id;
+    const p=S.miPartidas.find(x=>x.id===id);
+    if(confirm(`¿Borrar «${p.concepto}»?`)) borrar('mi_partidas', id);
+  });
+}
+
+/* =====================================================================
+   ANÁLISIS · todo lo interpretativo en un sitio. Las demás pestañas son
+   tablas para trabajar; esta es para entender.
+   ===================================================================== */
+function resumenMesFusion(m){
+  const c  = calculoMes(m.id);
+  const ll = loQueMeLlevo(m);
+  const iv = calculoMio(m.id);
+  return {m, anio:m.anio, mes:m.mes, conjunto:c.presupuesto, gasto:c.gasto,
+          ahorro:c.ahorro, porc:ll.mio?ll.mio.cuota:0, aporta:ll.aporta,
+          cobrado:ll.cobrado, reservado:ll.reservado, seLleva:ll.seLleva,
+          individual:iv.presupuesto, abonado:iv.abonado,
+          pendiente:iv.pendiente, miAhorro:iv.ahorro,
+          sobra:n2(ll.seLleva - iv.presupuesto), iv};
+}
+function vAnalisis(){
+  const rs = S.meses.map(resumenMesFusion);
+  if(!rs.length){
+    $('#tAnalisis').innerHTML=`<div class="card"><p class="mut sm">Todavía no hay
+      meses que analizar.</p></div>`;
+    return;
+  }
+  const conCobro = rs.filter(r=>r.cobrado>0);
+  const conMio   = rs.filter(r=>r.individual>0);
+  const med = (arr,f) => arr.length ? n2(sum(arr,f)/arr.length) : 0;
+  const act = rs.find(r=>r.anio===S.anio && r.mes===S.mes) || rs[rs.length-1];
+  const tot = {
+    conjunto:n2(sum(rs,r=>r.conjunto)), aporta:n2(sum(rs,r=>r.aporta)),
+    cobrado:n2(sum(rs,r=>r.cobrado)),   seLleva:n2(sum(conCobro,r=>r.seLleva)),
+    individual:n2(sum(rs,r=>r.individual)), abonado:n2(sum(rs,r=>r.abonado)),
+    miAhorro:n2(sum(rs,r=>r.miAhorro)),
+  };
+  // acumulado por categoría de lo individual
+  const cats=new Map();
+  rs.forEach(r=>r.iv.filas.forEach(p=>{
+    const k=miCatNom(p.categoria_id);
+    cats.set(k, n2((cats.get(k)||0)+p.importe));
+  }));
+  const filasCat=[...cats.entries()].sort((a,b)=>b[1]-a[1]);
+  const topCat=filasCat[0]?.[1]||1;
+
+  const notas=[];
+  if(conCobro.length>=2){
+    const u=conCobro.at(-1), p=conCobro.at(-2);
+    const d=n2(u.seLleva-p.seLleva);
+    notas.push(`En ${MESES[u.mes-1]} te llevaste <b>${eur(u.seLleva)}</b>,
+      ${d>=0?'<b>'+eur(d)+' más</b>':'<b>'+eur(-d)+' menos</b>'} que en
+      ${MESES[p.mes-1]}.`);
+  }
+  if(conCobro.length){
+    const pmin=conCobro.reduce((a,b)=>a.porc<b.porc?a:b);
+    const pmax=conCobro.reduce((a,b)=>a.porc>b.porc?a:b);
+    notas.push(`Tu porcentaje del conjunto ha ido del
+      <b>${(pmin.porc*100).toFixed(2)}%</b> (${MESES[pmin.mes-1]} ${pmin.anio}) al
+      <b>${(pmax.porc*100).toFixed(2)}%</b> (${MESES[pmax.mes-1]} ${pmax.anio});
+      de media <b>${(med(conCobro,r=>r.porc)*100).toFixed(2)}%</b>.`);
+  }
+  if(conMio.length){
+    const caro=conMio.reduce((a,b)=>a.individual>b.individual?a:b);
+    notas.push(`Tu mes individual más caro fue <b>${MESES[caro.mes-1]}
+      ${caro.anio}</b> con ${eur(caro.individual)}; la media es
+      ${eur(med(conMio,r=>r.individual))}.`);
+  }
+  if(filasCat.length)
+    notas.push(`Donde más se te va de lo tuyo es <b>${esc(filasCat[0][0])}</b>:
+      ${eur(filasCat[0][1])} en total.`);
+  const flojos=conMio.filter(r=>r.abonado < r.individual*0.95);
+  if(flojos.length)
+    notas.push(`Te quedan pagos sin cerrar en <b>${flojos.length} mes(es)</b>:
+      ${flojos.slice(-4).map(r=>`${MESES[r.mes-1].slice(0,3)}
+      ${String(r.anio).slice(2)} (${eur(r.pendiente)})`).join(', ')}.`);
+  const apretados=conCobro.filter(r=>r.sobra<0);
+  if(apretados.length)
+    notas.push(`En <b>${apretados.length} mes(es)</b> tu presupuesto individual
+      pasó de lo que te llevaste a la cuenta.`);
+
+  $('#tAnalisis').innerHTML = `
+  <div class="kpis">
+    <div class="kpi"><div class="t">Meses registrados</div>
+      <div class="v">${rs.length}</div>
+      <div class="xs mut">de ${MESES[rs[0].mes-1].slice(0,3)} ${rs[0].anio} a
+        ${MESES[rs.at(-1).mes-1].slice(0,3)} ${rs.at(-1).anio}</div></div>
+    <div class="kpi"><div class="t">Mi parte del conjunto</div>
+      <div class="v">${eur(tot.aporta)}</div>
+      <div class="xs mut">de ${eur(tot.conjunto)} presupuestados en casa<br>
+        media ${eur(med(rs,r=>r.aporta))}/mes</div></div>
+    <div class="kpi"><div class="t">Me he llevado a la cuenta</div>
+      <div class="v">${eur(tot.seLleva)}</div>
+      <div class="xs mut">en ${conCobro.length} mes(es) con sueldo apuntado<br>
+        media ${eur(med(conCobro,r=>r.seLleva))}/mes</div></div>
+    <div class="kpi"><div class="t">Mi presupuesto individual</div>
+      <div class="v">${eur(tot.individual)}</div>
+      <div class="xs mut">media ${eur(med(conMio,r=>r.individual))}/mes ·
+        abonado ${celdaPct(tot.abonado,tot.individual)}</div></div>
+    <div class="kpi"><div class="t">De lo mío, a ahorro</div>
+      <div class="v">${eur(tot.miAhorro)}</div>
+      <div class="xs mut">media ${eur(med(rs,r=>r.miAhorro))}/mes</div></div>
+  </div>
+
+  ${notas.length?`<div class="card grid"><h2>Lo que salta a la vista</h2>
+    <div class="avisos">${notas.map(t=>
+      `<div class="aviso w">💡<div>${t}</div></div>`).join('')}</div></div>`:''}
+
+  <div class="two">
+    <div class="card grid"><h2>A dónde va lo que cobro</h2>
+      <div class="chartbox" style="height:250px"><canvas id="chAnDona"></canvas></div>
+      <p class="xs mut">${MESES[act.mes-1]} de ${act.anio}, sobre
+        ${eur(act.cobrado)} cobrados.</p></div>
+    <div class="card grid"><h2>Mes a mes contra lo cobrado</h2>
+      <div class="chartbox" style="height:250px"><canvas id="chAnMeses"></canvas></div>
+      <p class="xs mut">Apilado: mi parte del conjunto y mi presupuesto
+        individual. La línea es lo que cobré.</p></div>
+  </div>
+
+  <div class="two">
+    <div class="card grid"><h2>Evolución de mi porcentaje</h2>
+      <div class="chartbox" style="height:230px"><canvas id="chAnPorc"></canvas></div>
+    </div>
+    <div class="card grid"><h2>Lo mío: presupuestado contra abonado</h2>
+      <div class="chartbox" style="height:230px"><canvas id="chAnAbon"></canvas></div>
+    </div>
+  </div>
+
+  <div class="card grid">
+    <div class="row"><h2>Todos los meses</h2>
+      <button class="gh sm" id="anCsv" style="margin-left:auto">Descargar CSV</button></div>
+    <div class="tw"><table class="tarjetas"><thead><tr><th>Mes</th>
+      <th class="right">Cobrado</th><th class="right">Pluxee</th>
+      <th class="right">Conjunto</th><th class="right">%</th>
+      <th class="right">Mi parte</th><th class="right">Me llevo</th>
+      <th class="right">Individual</th><th class="right">Abonado</th>
+      <th class="right">Sobra</th></tr></thead><tbody>
+      ${[...rs].reverse().map(r=>`<tr>
+        <td><a href="#" class="anMes b" data-a="${r.anio}" data-m="${r.mes}"
+          >${MESES[r.mes-1].slice(0,3)} ${r.anio}</a></td>
+        <td class="right" data-label="Cobrado">
+          ${r.cobrado?eur(r.cobrado):'—'}</td>
+        <td class="right mut" data-label="Pluxee">
+          ${r.reservado?eur(r.reservado):'—'}</td>
+        <td class="right" data-label="Conjunto">${eur(r.conjunto)}</td>
+        <td class="right" data-label="Mi porcentaje">
+          ${(r.porc*100).toFixed(2)}%</td>
+        <td class="right b" data-label="Mi parte">${eur(r.aporta)}</td>
+        <td class="right ${r.seLleva<0?'bad':''}" data-label="Me llevo">
+          ${r.cobrado?eur(r.seLleva):'—'}</td>
+        <td class="right" data-label="Individual">
+          ${r.individual?eur(r.individual):'—'}</td>
+        <td class="right" data-label="Abonado">
+          ${r.individual?celdaPct(r.abonado,r.individual):'—'}</td>
+        <td class="right ${r.sobra<0?'bad':''}" data-label="Sobra">
+          ${r.cobrado&&r.individual?eur(r.sobra):'—'}</td></tr>`).join('')}
+      <tr><td class="b">Total</td>
+        <td class="right b" data-label="Cobrado">${eur(tot.cobrado)}</td><td></td>
+        <td class="right b" data-label="Conjunto">${eur(tot.conjunto)}</td><td></td>
+        <td class="right b" data-label="Mi parte">${eur(tot.aporta)}</td>
+        <td class="right b" data-label="Me llevo">${eur(tot.seLleva)}</td>
+        <td class="right b" data-label="Individual">${eur(tot.individual)}</td>
+        <td class="right b" data-label="Abonado">
+          ${celdaPct(tot.abonado,tot.individual)}</td><td></td></tr>
+    </tbody></table></div>
+    <p class="xs mut">«Sobra» es lo que me llevo menos mi presupuesto individual.
+      Los meses sin sueldo apuntado salen con guion.</p>
+  </div>
+
+  ${filasCat.length?`<div class="card grid">
+    <h2>En qué se me va lo mío</h2>
+    <div class="tw"><table class="tarjetas"><thead><tr><th>Categoría</th>
+      <th class="right">Total</th><th class="right">Media/mes</th>
+      <th style="width:120px"></th></tr></thead><tbody>
+      ${filasCat.map(([nom,v])=>`<tr>
+        <td><span class="b">${esc(nom)}</span></td>
+        <td class="right" data-label="Total">${eur(v)}</td>
+        <td class="right" data-label="Media/mes">
+          ${eur(n2(v/Math.max(1,conMio.length)))}</td>
+        <td>${barraMia(v, topCat)}</td></tr>`).join('')}
+    </tbody></table></div></div>`:''}`;
+
+  $$('.anMes').forEach(a=>a.onclick=e=>{
+    e.preventDefault();
+    S.anio=+a.dataset.a; S.mes=+a.dataset.m; S.tab='resumen';
+    $('#mAnio').value=S.anio; $('#mMes').value=S.mes;
+    render(); window.scrollTo({top:0,behavior:'smooth'});
+  });
+  $('#anCsv').onclick=()=>{
+    const cab=['Año','Mes','Cobrado','Pluxee','Conjunto','Mi porcentaje',
+               'Mi parte','Me llevo','Individual','Abonado','Pendiente','Sobra'];
+    const filas=rs.map(r=>[r.anio,r.mes,r.cobrado,r.reservado,r.conjunto,
+      (r.porc*100).toFixed(2),r.aporta,r.seLleva,r.individual,r.abonado,
+      r.pendiente,r.sobra]);
+    const txt=[cab,...filas].map(f=>f.join(';')).join('\n');
+    const a=document.createElement('a');
+    a.href=URL.createObjectURL(new Blob(['﻿'+txt],
+      {type:'text/csv;charset=utf-8'}));
+    a.download='mis-finanzas.csv'; a.click();
+  };
+
+  const etq = rs.map(r=>`${MESES[r.mes-1].slice(0,3)} ${String(r.anio).slice(2)}`);
+  const trozos=[
+    {nombre:'Mi parte del conjunto', valor:act.aporta},
+    {nombre:'Mi presupuesto individual', valor:act.individual},
+    {nombre:'Pluxee', valor:act.reservado},
+    {nombre:'Sin asignar', valor:Math.max(0, act.sobra)},
+  ].filter(d=>d.valor>0);
+  if(trozos.length) nuevoChart('chAnDona',{type:'doughnut',
+    data:{labels:trozos.map(d=>d.nombre),
+      datasets:[{data:trozos.map(d=>d.valor),backgroundColor:PALETA,
+        borderWidth:0}]}, options:{cutout:'58%'}});
+  nuevoChart('chAnMeses',{type:'bar', data:{labels:etq, datasets:[
+    {label:'Mi parte del conjunto',data:rs.map(r=>r.aporta),
+     backgroundColor:'#4f46e5',borderRadius:5,stack:'g'},
+    {label:'Individual',data:rs.map(r=>r.individual),
+     backgroundColor:'#ec4899',borderRadius:5,stack:'g'},
+    {label:'Cobrado',data:rs.map(r=>r.cobrado||null),type:'line',
+     borderColor:'#10b981',backgroundColor:'#10b981',tension:.3,pointRadius:2,
+     spanGaps:true}]},
+    options:{scales:{x:{stacked:true},y:{stacked:true}}}});
+  const cp=rs.filter(r=>r.porc>0);
+  if(cp.length) nuevoChart('chAnPorc',{type:'line',
+    data:{labels:cp.map(r=>`${MESES[r.mes-1].slice(0,3)} ${String(r.anio).slice(2)}`),
+      datasets:[{label:'Mi porcentaje',data:cp.map(r=>n2(r.porc*100)),
+        borderColor:'#8b5cf6',backgroundColor:'rgba(139,92,246,.18)',fill:true,
+        tension:.3,pointRadius:2,borderWidth:2}]},
+    options:{plugins:{tooltip:{callbacks:{
+      label:c=>` ${c.parsed.y.toFixed(2)} %`}}},
+      scales:{y:{ticks:{callback:v=>v+' %'}}}}});
+  nuevoChart('chAnAbon',{type:'bar', data:{labels:etq, datasets:[
+    {label:'Presupuestado',data:rs.map(r=>r.individual),
+     backgroundColor:'#c7d2fe',borderRadius:5},
+    {label:'Abonado',data:rs.map(r=>r.abonado),
+     backgroundColor:'#14b8a6',borderRadius:5}]}});
+}
+
+/* =====================================================================
    escritura en base de datos
    ===================================================================== */
 async function guardar(tabla, fila, pk='id'){
@@ -2148,7 +2981,8 @@ async function crearMes(copiar){
   try{
     const prev=mesPrevio(S.anio,S.mes);
     const r=await S.sb.from('meses').insert({hogar_id:S.hogar.id, anio:S.anio,
-      mes:S.mes, modo_reparto:prev?prev.modo_reparto:'proporcional'})
+      mes:S.mes, modo_reparto:prev?prev.modo_reparto:'proporcional',
+      porcentaje:prev?prev.porcentaje:null})
       .select().single();
     if(r.error) throw r.error;
     await cargarTodo();
@@ -2164,8 +2998,17 @@ async function crearMes(copiar){
       const ing=S.ingresos.filter(i=>i.mes_id===prev.id);
       if(ing.length){
         const ins2=await S.sb.from('ingresos').insert(ing.map(i=>({mes_id:m.id,
-          persona_id:i.persona_id, importe:i.importe})));
+          persona_id:i.persona_id, importe:i.importe,
+          reservado:i.reservado ?? 0})));
         if(ins2.error) throw ins2.error;
+      }
+      // mi presupuesto individual: solo las partidas fijas, sin lo abonado
+      const mias=miDelMes(prev.id).filter(p=>p.fijo);
+      if(mias.length && !S.faltaMio){
+        const ins3=await S.sb.from('mi_partidas').insert(mias.map(p=>({
+          mes_id:m.id, categoria_id:p.categoria_id, concepto:p.concepto,
+          importe:p.importe, abonado:0, dia:p.dia, fijo:true, orden:p.orden})));
+        if(ins3.error) throw ins3.error;
       }
       await cargarTodo();
     }
