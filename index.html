@@ -314,6 +314,114 @@ details>summary{cursor:pointer;font-weight:600;font-size:.84rem;color:var(--mut)
   .toast{bottom:calc(6.2rem + env(safe-area-inset-bottom,0px))}
   h1{font-size:1.35rem}
 }
+
+/* =====================================================================
+   iPHONE · segunda pasada. Todo lo de aquí abajo vive dentro de la media
+   query, así que en el ordenador no cambia absolutamente nada.
+   Tres cosas: campos grandes de verdad, fichas que se lean de un vistazo
+   y apuntar un gasto en el menor número de toques.
+   ===================================================================== */
+@media (max-width:820px){
+
+  /* --------------------------------------------- 1 · campos que se tocan bien
+     El mínimo de Apple para un objetivo táctil son 44 px. Los campos pasan a
+     48 y los botones a 46, con más aire dentro. */
+  input,select,textarea{
+    font-size:17px; padding:.72rem .85rem; border-radius:14px;
+    min-height:48px; line-height:1.25;
+  }
+  select{padding-right:2.2rem;
+    background-position:calc(100% - 17px) 52%, calc(100% - 11px) 52%;
+    background-size:6px 6px, 6px 6px}
+  input[type=date]{min-height:48px}
+  button{min-height:46px; padding:.68rem 1.05rem; border-radius:15px}
+  button.sm{min-height:40px; padding:.5rem .8rem; border-radius:12px}
+  label{font-size:.78rem; margin-bottom:.3rem}
+  /* las casillas, del tamaño de un dedo */
+  input[type=checkbox]{width:26px; height:26px; border-radius:8px}
+  /* nada de destello gris al tocar, y sin los 300 ms de espera del navegador */
+  *{-webkit-tap-highlight-color:transparent}
+  button,select,input,a,summary,[data-tab]{touch-action:manipulation}
+  /* el rebote del final no arrastra la página de detrás */
+  body{overscroll-behavior-y:contain}
+
+  /* dentro de las fichas los campos siguen siendo cómodos */
+  table.tarjetas td input,table.tarjetas td select{
+    min-height:44px; font-size:16px; padding:.55rem .7rem; border-radius:12px}
+  table.tarjetas td>input,table.tarjetas td>select{max-width:58%}
+
+  /* -------------------------------------------------- 2 · fichas legibles
+     Menos ruido: la primera celda hace de título con su raya, las etiquetas
+     más discretas y la cifra a la derecha con peso. */
+  table.tarjetas tr{
+    padding:.75rem .9rem; border-radius:18px; margin-bottom:.6rem;
+    border:1px solid var(--brd2);
+    box-shadow:0 1px 2px rgba(13,20,36,.05)}
+  table.tarjetas td{padding:.3rem 0; font-size:.95rem; min-height:32px}
+  /* las celdas sin etiqueta son los títulos de cada ficha */
+  table.tarjetas td:not([data-label]):first-child{
+    font-size:1.05rem; letter-spacing:-.01em;
+    padding-bottom:.5rem; margin-bottom:.35rem;
+    border-bottom:1px solid var(--brd2); display:block; text-align:left}
+  table.tarjetas td:not([data-label]):first-child::after{content:''}
+  table.tarjetas td::before{
+    font-size:.72rem; letter-spacing:.03em; color:var(--mut);
+    font-weight:700; opacity:.9}
+  /* la cifra, con cuerpo */
+  table.tarjetas td.right{font-weight:640; font-size:1rem}
+  table.tarjetas td.right.b{font-size:1.05rem}
+  /* la última celda, con los botones, hace de pie de la ficha */
+  table.tarjetas td:last-child:not([data-label]){
+    padding-top:.55rem; margin-top:.35rem;
+    border-top:1px solid var(--brd2);
+    display:flex; gap:.5rem; justify-content:flex-end; align-items:center}
+  table.tarjetas td:last-child:not([data-label]) button{margin-left:0}
+  /* la fila de totales se distingue del resto */
+  table.tarjetas tbody tr:last-child{
+    background:var(--pri-soft); border-color:transparent}
+
+  /* los rótulos de las tarjetas de cifras, un poco más grandes */
+  .kpi .t{font-size:.7rem}
+  .kpi .v{font-size:1.5rem}
+  .kpis{gap:.6rem}
+
+  /* ------------------------------------- 3 · apuntar un gasto en tres toques
+     El importe manda: ocupa el ancho y se escribe grande. Debajo, solo lo
+     imprescindible, y el botón a lo ancho al final. */
+  .formGasto{grid-template-columns:1fr 1fr!important; gap:.6rem}
+  .formGasto>#wImporte{order:1; grid-column:1/-1}
+  .formGasto>#wPartida{order:2; grid-column:1/-1}
+  .formGasto>#gCbox   {order:3; grid-column:1/-1}
+  .formGasto>#wCuenta {order:4}
+  .formGasto>#gDestBox{order:5}
+  .formGasto>#wFecha  {order:6}
+  .formGasto>#wDesc   {order:7; grid-column:1/-1}
+  .formGasto>#wAdd    {order:8; grid-column:1/-1}
+  .formGasto>#wAdd button{width:100%; min-height:52px; font-size:17px}
+  #gI{font-size:2rem; font-weight:730; text-align:right; min-height:64px;
+      letter-spacing:-.02em; padding:.5rem .85rem}
+  #wImporte label{font-size:.8rem}
+
+  /* el botón flotante, un poco más a mano y con el signo centrado */
+  #fab{width:58px; height:58px; font-size:2rem; font-weight:400}
+
+  /* las hojas que suben desde abajo, con recorrido si no caben */
+  #hoja .panel{max-height:78dvh; overflow-y:auto;
+    -webkit-overflow-scrolling:touch}
+  #hoja .panel button{min-height:52px}
+
+  /* los desplegables de mes de la cabecera, más altos y legibles */
+  .msel select{min-height:44px; font-size:16px}
+  .msel button{min-height:44px; min-width:44px}
+
+  /* las gráficas ocupan menos alto en pantalla pequeña */
+  .chartbox{height:210px!important}
+
+  details>summary{min-height:44px; display:flex; align-items:center}
+}
+@media (max-width:820px) and (prefers-color-scheme:dark){
+  table.tarjetas tr{box-shadow:none}
+}
 </style>
 </head>
 <body>
@@ -431,6 +539,10 @@ const hoyISO = () => new Date().toISOString().slice(0,10);
 const diasMes = (y,m) => new Date(Date.UTC(y,m,0)).getUTCDate();
 const dowLun  = (y,m,d) => (new Date(Date.UTC(y,m-1,d)).getUTCDay()+6)%7;
 const sum = (a,f=x=>x) => a.reduce((t,x)=>t+(Number(f(x))||0),0);
+/** ¿Estamos en el móvil? Es el mismo corte que usa el CSS (820 px), para que
+ *  el comportamiento y el aspecto no se contradigan. */
+const esMovil = () => !!(window.matchMedia
+  && window.matchMedia('(max-width:820px)').matches);
 const pct = (a,b) => b>0 ? Math.min(100, (a/b)*100) : (a>0?100:0);
 
 let toastT;
@@ -1427,21 +1539,24 @@ function vGastos(m){
   $('#tGastos').innerHTML=`
   <div class="card grid">
     <h2>Apuntar un gasto</h2>
-    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">
-      <div><label>Fecha</label><input id="gF" type="date"></div>
-      <div><label>Importe</label><input id="gI" type="number" step="0.01" placeholder="0,00"></div>
-      <div><label>Partida</label><select id="gC">${opts}</select></div>
+    <div class="grid formGasto"
+         style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))">
+      <div id="wFecha"><label>Fecha</label><input id="gF" type="date"></div>
+      <div id="wImporte"><label>Importe</label><input id="gI" type="number"
+        step="0.01" inputmode="decimal" enterkeyhint="next" placeholder="0,00"></div>
+      <div id="wPartida"><label>Partida</label><select id="gC">${opts}</select></div>
       <div id="gCbox" class="hide"><label>Comida</label><select id="gComida">
         <option value="">—</option>
         ${COMIDAS.map(([k,t])=>`<option value="${k}">${t}</option>`).join('')}</select></div>
-      <div><label>Sale de</label><select id="gM">${optsCuentas()
+      <div id="wCuenta"><label>Sale de</label><select id="gM">${optsCuentas()
         ||'<option value="">— sin cuentas —</option>'}</select></div>
       <div id="gDestBox" class="hide"><label>Y entra en</label>
         <select id="gDest">${optsCuentas(cuentaAhorro()?.id)
         ||'<option value="">— sin cuentas —</option>'}</select></div>
-      <div style="grid-column:span 2"><label>Descripción</label>
-        <input id="gD" placeholder="Compra semanal, cine…"></div>
-      <div style="display:flex;align-items:flex-end"><button id="gAdd">Añadir</button></div>
+      <div id="wDesc" style="grid-column:span 2"><label>Descripción</label>
+        <input id="gD" enterkeyhint="done" placeholder="Compra semanal, cine…"></div>
+      <div id="wAdd" style="display:flex;align-items:flex-end">
+        <button id="gAdd">Añadir</button></div>
     </div>
     <label class="row sm" style="gap:.4rem;cursor:pointer;color:var(--ink)">
       <input type="checkbox" id="gX"> Gasto extra, fuera de lo presupuestado
@@ -1501,6 +1616,13 @@ function vGastos(m){
   };
   $('#gC').onchange=sync; $('#gF').onchange=sync; sync();
   $('#gI').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#gAdd').click(); });
+  $('#gD').addEventListener('keydown',e=>{ if(e.key==='Enter') $('#gAdd').click(); });
+  /** En el móvil, tras apuntar se vuelve al importe: así se meten tres gastos
+   *  seguidos sin volver a buscar el campo. */
+  const seguirApuntando = () => {
+    if(!esMovil()) return;
+    setTimeout(()=>{ const i=$('#gI'); if(i) i.focus(); }, 150);
+  };
   $('#gAdd').onclick=async()=>{
     const importe=n2($('#gI').value);
     if(!importe) return toast('Pon un importe', true);
@@ -1531,9 +1653,11 @@ function vGastos(m){
         descripcion:desc||`Ahorro de ${MESES[S.mes-1]}`});
       if(r.error) return fail(r.error);
       await recargar();
+      seguirApuntando();
       return toast(`${eur(importe)} de ${esc(cta?.nombre||'la cuenta')} a `
         +`${esc(dest.nombre)}`);
     }
+    seguirApuntando();
     toast($('#gX').checked ? 'Gasto extra apuntado' : 'Gasto apuntado');
   };
   $$('.gDel').forEach(b=>b.onclick=()=>borrar('gastos',+b.dataset.id));
