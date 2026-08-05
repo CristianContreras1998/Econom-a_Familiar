@@ -348,7 +348,22 @@ details>summary{cursor:pointer;font-weight:600;font-size:.84rem;color:var(--mut)
   /* dentro de las fichas los campos siguen siendo cómodos */
   table.tarjetas td input,table.tarjetas td select{
     min-height:44px; font-size:16px; padding:.55rem .7rem; border-radius:12px}
-  table.tarjetas td>input,table.tarjetas td>select{max-width:58%}
+
+  /* Los anchos fijos de la tabla de escritorio (width:112px en la celda, o
+     width:56px en el campo del día) no tienen sentido cuando la fila se
+     convierte en ficha: ahogan el campo y no se ve el número. Aquí se anulan y
+     el campo se queda con todo el hueco que sobra a la derecha de la etiqueta. */
+  table.tarjetas td{width:auto!important; min-width:0}
+  table.tarjetas td>input,table.tarjetas td>select{
+    flex:1 1 auto; width:auto!important; max-width:none;
+    min-width:8.5rem; margin-left:auto}
+  table.tarjetas td>input[type=number]{text-align:right;
+    font-variant-numeric:tabular-nums; font-weight:600}
+  /* las casillas no se estiran */
+  table.tarjetas td>input[type=checkbox]{
+    flex:0 0 auto; min-width:0; width:26px!important; margin-left:auto}
+  /* y la etiqueta cede sitio en vez de empujar */
+  table.tarjetas td::before{flex:0 1 auto; min-width:0; overflow-wrap:anywhere}
 
   /* -------------------------------------------------- 2 · fichas legibles
      Menos ruido: la primera celda hace de título con su raya, las etiquetas
@@ -413,6 +428,10 @@ details>summary{cursor:pointer;font-weight:600;font-size:.84rem;color:var(--mut)
   /* los desplegables de mes de la cabecera, más altos y legibles */
   .msel select{min-height:44px; font-size:16px}
   .msel button{min-height:44px; min-width:44px}
+
+  /* campos sueltos que en el escritorio llevan un ancho fijo pequeño */
+  #repPorc{width:7rem!important; text-align:right; font-weight:600}
+  #cPorc,#cCobrado,#cReservado{text-align:right}
 
   /* las gráficas ocupan menos alto en pantalla pequeña */
   .chartbox{height:210px!important}
