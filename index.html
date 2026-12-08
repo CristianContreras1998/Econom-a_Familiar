@@ -541,7 +541,7 @@ function calculoMes(mid){
   par.forEach(p => { const c = tocar(p.categoria_id);
     c.presupuesto = n2(c.presupuesto + +p.importe);
     c.auto = c.auto || p.auto_gastado; c.etiquetas.push(p); });
-  gas.forEach(g => { const c = tocar(g.categoria_id); c.apuntado = n2(c.apuntado + +g.importe); });
+  gas.forEach(g => { if(g.extra) return; const c = tocar(g.categoria_id); c.apuntado = n2(c.apuntado + +g.importe); });
   const filas = [...cats.values()].map(c => {
     const gasto = c.apuntado > 0 ? c.apuntado : (c.auto ? c.presupuesto : 0);
     return { ...c, gasto: n2(gasto), restante: n2(c.presupuesto - gasto),
@@ -551,7 +551,7 @@ function calculoMes(mid){
   const gasto = n2(sum(filas, f => f.gasto));
   const ahorro = n2(sum(filas.filter(f => f.cat?.tipo === 'ahorro'), f => f.presupuesto));
   return { filas, presupuesto, gasto, restante: n2(presupuesto - gasto), ahorro,
-           apuntado: n2(sum(gas, g => g.importe)),
+           apuntado: n2(sum(gas.filter(g => !g.extra), g => g.importe)),
            extras: n2(sum(gas.filter(g => g.extra), g => g.importe)) };
 }
 
@@ -611,7 +611,7 @@ function semanasNaturales(y, m){
 }
 const semanaDe = (fecha, sem) => sem.find(s => fecha >= s.inicio && fecha <= s.fin) || null;
 const esComida = g => catById(g.categoria_id)?.tipo === 'comida';
-const gastosSemana = s => S.gastos.filter(g => g.semana_id === s.id && esComida(g));
+const gastosSemana = s => S.gastos.filter(g => g.semana_id === s.id && esComida(g) && !g.extra);
 const gastoSemana = s => n2(sum(gastosSemana(s), g => g.importe));
 
 /** El libro único, como en Mis Finanzas: gastos, ingresos y traspasos
@@ -678,7 +678,7 @@ function derive(){
       S.budIdx.set(String(it.id), { it, ym });
     });
     const gm = delMes(S.gastos, m.id);
-    items.forEach(it => S.bcnt.set(it.id, gm.filter(g => g.categoria_id === it.c).length));
+    items.forEach(it => S.bcnt.set(it.id, gm.filter(g => g.categoria_id === it.c && !g.extra).length));
     /* ajuste por traspasos marcados: si la categoría tiene gastos
        reales, lo marcado se suma a lo de su partida; si no los tiene,
        lo marcado manda sobre el estimado «fijo» de toda la categoría
@@ -1052,7 +1052,7 @@ function header(){
     const m = mesActual(); let pres = 0, gas = 0;
     if(m){ const catCom = catByNom('Comida');
       pres = n2(sum(delMes(S.partidas, m.id).filter(p => p.categoria_id === catCom?.id), p => p.importe));
-      gas = n2(sum(delMes(S.gastos, m.id).filter(g => g.categoria_id === catCom?.id), g => g.importe)); }
+      gas = n2(sum(delMes(S.gastos, m.id).filter(g => g.categoria_id === catCom?.id && !g.extra), g => g.importe)); }
     return `<div class="bar"><button class="ib" data-act="tab" data-v="mo" aria-label="Volver">${ic('chl')}</button><h1>Comida</h1><span></span></div><div class="sum"><div><span>Presupuesto</span><b class="num">${fm(pres)}</b></div><div><span>Gastado</span><b class="num exp">${fm(gas)}</b></div><div><span>Queda</span><b class="num ${pres - gas < 0 ? 'exp' : 'inc'}">${fm(pres - gas)}</b></div></div>`;
   }
   if(S.tab === 'hist') return `<div class="bar"><button class="ib" data-act="tab" data-v="mo" aria-label="Volver">${ic('chl')}</button><h1>Histórico</h1><span></span></div>`;
@@ -1237,7 +1237,7 @@ function resView(){
   const desvio = n2(sum(gm.filter(g => g.extra || !conPartida.has(g.categoria_id)), g => g.importe));
   const catCom = catByNom('Comida');
   const presComida = n2(sum(delMes(S.partidas, m.id).filter(p => p.categoria_id === catCom?.id), p => p.importe));
-  const gasComida = n2(sum(gm.filter(g => g.categoria_id === catCom?.id), g => g.importe));
+  const gasComida = n2(sum(gm.filter(g => g.categoria_id === catCom?.id && !g.extra), g => g.importe));
   const avisos = [];
   c.filas.forEach(f => { if(f.presupuesto > 0 && f.gasto > f.presupuesto + .004)
     avisos.push({ l: 'bad', icon: 'alert', html: `<b>${esc(f.cat?.nombre || '—')}</b> se ha pasado ${fe(f.gasto - f.presupuesto)} (${fe(f.gasto)} de ${fe(f.presupuesto)})` }); });
@@ -1299,10 +1299,11 @@ function buBody(){
   if(groups.has('_')){ const list = groups.get('_'); h += `<div class="grp"><div class="gh"><span>Sin categoría</span></div>${list.map(it => bRow(it, pace)).join('')}</div>`; }
   /* fuera de presupuesto: gastos del mes cuya categoría no tiene partida */
   const conPartida = new Set(b.items.map(x => x.c));
-  const outList = delMes(S.gastos, m.id).filter(g => !conPartida.has(g.categoria_id));
+  const outList = delMes(S.gastos, m.id).filter(g => g.extra || !conPartida.has(g.categoria_id));
   const outSum = n2(sum(outList, g => g.importe)), allE = c => c;
   const calc = calculoMes(m.id);
-  h += `<div class="card"><h3>Fuera de presupuesto</h3><div class="bh"><span>${outList.length} gasto${outList.length === 1 ? '' : 's'} sin partida</span><b class="num exp">${fe(outSum)}</b></div>${calc.apuntado ? `<p class="note" style="margin:4px 0 0">${pct(outSum / Math.max(calc.apuntado, 1))} de todo lo apuntado en ${esc(MES[S.m])}.</p>` : ''}</div>`;
+  const totalApuntado = n2(calc.apuntado + calc.extras);
+  h += `<div class="card"><h3>Fuera de presupuesto</h3><div class="bh"><span>${outList.length} gasto${outList.length === 1 ? '' : 's'} fuera de presupuesto</span><b class="num exp">${fe(outSum)}</b></div>${totalApuntado ? `<p class="note" style="margin:4px 0 0">${pct(outSum / Math.max(totalApuntado, 1))} de todo lo apuntado en ${esc(MES[S.m])}. Estos gastos no aparecen ni suman en ninguna partida.</p>` : ''}</div>`;
   return h + `<div class="btns pad" style="padding-top:4px"><button class="btn sec" data-act="bcopy">Copiar a otro mes</button><button class="btn sec" data-act="bnew">Nueva partida</button></div><div class="pad"><button class="btn danger" style="width:100%" data-act="bdelmes">Borrar ${esc(MES[S.m])} entero</button></div>`;
 }
 
@@ -1380,15 +1381,21 @@ function comidaBody(){
     return `<div class="empty"><b>Semanas sin generar</b>Genera las semanas naturales del mes y reparte el presupuesto de comida (${fe(presComida)}) según los días de cada una.<div class="stack"><button class="btn pri" data-act="semgen">Generar semanas</button></div></div>`;
   }
   const asignado = n2(sum(sem, s => s.presupuesto)), gastado = n2(sum(sem, s => gastoSemana(s)));
+  const extrasComida = delMes(S.gastos, m.id).filter(g => g.categoria_id === catComida?.id && g.extra);
+  const extrasComidaSum = n2(sum(extrasComida, g => g.importe));
   let h = `<div class="card kpis"><div class="kpi"><span>Presupuesto comida</span><b class="num">${fm(presComida)}</b></div><div class="kpi"><span>Repartido en semanas</span><b class="num ${Math.abs(asignado - presComida) > .01 ? 'exp' : ''}">${fm(asignado)}</b></div><div class="kpi"><span>Gastado</span><b class="num exp">${fm(gastado)}</b></div></div>`;
+  const diasTotComida = diasMes(m.anio, m.mes);
+  const semanalRef = presComida ? n2(presComida * 7 / diasTotComida) : (sem.length ? n2(asignado * 7 / diasTotComida) : 0);
+  h += `<div class="card"><h3>Presupuesto semanal</h3><p class="note" style="margin:0 0 10px">Elige cuánto quieres gastar por semana en comida y pulsa Aplicar. Cada semana completa tendrá ese importe y las semanas de menos días (principio o fin de mes) tendrán su parte proporcional.</p><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><input id="semPresInput" type="number" step="0.01" min="0" inputmode="decimal" value="${semanalRef || ''}" placeholder="Ej. 80" style="flex:1;min-width:110px;border:1px solid var(--ln);background:var(--sf2);border-radius:11px;padding:11px 12px;text-align:right" aria-label="Presupuesto semanal de comida en euros"><span class="mut">€ / semana</span><button class="btn pri sm" style="min-height:44px" data-act="semsetall">Aplicar a todas</button></div><p class="note" style="margin:8px 0 0">Si solo quieres cambiar una semana, tócala en la lista de abajo y pon su importe.</p></div>`;
   h += `<div class="sect">Semanas</div><div class="list" style="margin:0">${sem.map(s => {
     const g = gastoSemana(s), p = +s.presupuesto ? g / +s.presupuesto : 0, r = n2(+s.presupuesto - g);
     const lista = gastosSemana(s);
     const porComida = COMIDAS.map(([k, t]) => { const v = n2(sum(lista.filter(x => x.comida === k), x => x.importe)); return v ? `${t} ${fm(v)}` : ''; }).filter(Boolean).join(' · ');
-    return `<div class="bud"><div class="bh"><span><b>Semana ${s.numero}</b> <span class="mut" style="font-size:13px">${+s.inicio.slice(8)}–${+s.fin.slice(8)} ${M3[S.m]}</span></span><span class="num"><b>${fm(g)}</b> <span class="mut">/ ${fm(+s.presupuesto)}</span></span></div><div class="meter"><i style="width:${Math.min(p, 1) * 100}%;background:${bColor(p, 1)}"></i></div><div class="bf"><span>${lista.length} compra${lista.length === 1 ? '' : 's'}${porComida ? ' · ' + esc(porComida) : ''}</span><span>${r >= 0 ? `Quedan ${fe(r)}` : `Te pasas ${fe(-r)}`}</span></div></div>`;
+    return `<button type="button" class="bud" data-act="semedit" data-id="${esc(s.id)}" aria-label="Cambiar el presupuesto de la semana ${s.numero}"><div class="bh"><span><b>Semana ${s.numero}</b> <span class="mut" style="font-size:13px">${+s.inicio.slice(8)}–${+s.fin.slice(8)} ${M3[S.m]}</span></span><span class="num"><b>${fm(g)}</b> <span class="mut">/ ${fm(+s.presupuesto)}</span></span></div><div class="meter"><i style="width:${Math.min(p, 1) * 100}%;background:${bColor(p, 1)}"></i></div><div class="bf"><span>${lista.length} compra${lista.length === 1 ? '' : 's'}${porComida ? ' · ' + esc(porComida) : ''}</span><span>${r >= 0 ? `Quedan ${fe(r)}` : `Te pasas ${fe(-r)}`}</span></div></button>`;
   }).join('')}</div>`;
   h += `<div class="btns pad" style="padding-top:12px"><button class="btn sec" data-act="semrep">Repartir por días</button><button class="btn sec" data-act="semgen">Regenerar semanas</button></div>`;
-  const gm = delMes(S.gastos, m.id).filter(g => g.categoria_id === catComida?.id)
+  if(extrasComida.length) h += `<div class="card"><h3>Fuera de presupuesto</h3><div class="bh"><span>${extrasComida.length} compra${extrasComida.length === 1 ? '' : 's'} marcada${extrasComida.length === 1 ? '' : 's'} como extra</span><b class="num exp">${fe(extrasComidaSum)}</b></div><p class="note" style="margin:4px 0 0">No cuentan en ninguna semana ni en el total gastado de comida de arriba.</p></div>`;
+  const gm = delMes(S.gastos, m.id).filter(g => g.categoria_id === catComida?.id && !g.extra)
     .map(g => S.txs.find(t => t.gastoId === g.id)).filter(Boolean);
   if(gm.length) h += `<div class="sect">Compras del mes</div>` + [...groupDays(gm)].map(([d, l]) => dayBlock(d, l)).join('');
   return h;
@@ -1507,7 +1514,7 @@ function edBody(){
   <p class="note">${T === 'x' ? 'Un traspaso no cuenta como ingreso ni como gasto: solo cambia el dinero de cuenta. Si lo marcas con una partida en «Presupuesto», contará como cumplido en esa partida por su importe; sin marcar, no cuenta como presupuesto.'
     : T === 'i' ? 'Si marcas de quién es el sueldo, se apunta también en el reparto de ese mes (Estad. → Quién pone qué), para ver cuánto se lleva cada uno.'
     : deAhorro ? 'El ahorro no se gasta: sale de una cuenta y entra en la otra, y en el diario se ve como un traspaso.'
-    : 'El gasto se apunta en el mes de su fecha y va a la partida de su categoría.'}</p>`;
+    : 'El gasto se apunta en el mes de su fecha y va a la partida de su categoría. Si marcas «Extra», queda fuera de lo presupuestado: seguirá en el diario y en los totales del mes, pero no aparecerá ni sumará en ninguna partida ni en el presupuesto semanal de comida.'}</p>`;
 }
 function bRowEd(){
   const r = E.b ? (S.budIdx.get(String(E.b)) || S.budIdx.get(E.b)) : null;
@@ -1709,11 +1716,11 @@ function openBItem(id){
       const r = S.budIdx.get(id); if(!r) return empty('Esta partida ya no existe', '');
       const it = r.it, sp = S.bspent.get(id) || 0, a = +it.a || 0, p = a ? sp / a : 0, left = r2(a - sp);
       const m = r.mesRow || S.meses.find(x => `${x.anio}-${pad(x.mes)}` === r.ym);
-      const deGastos = m ? delMes(S.gastos, m.id).filter(g => g.categoria_id === it.c).map(g => S.txs.find(t => t.gastoId === g.id)).filter(Boolean) : [];
+      const deGastos = m ? delMes(S.gastos, m.id).filter(g => g.categoria_id === it.c && !g.extra).map(g => S.txs.find(t => t.gastoId === g.id)).filter(Boolean) : [];
       const marcadas = S.txs.filter(t => t.t === 'x' && t.b && String(t.b) === String(it.id));
       const list = [...new Map([...deGastos, ...marcadas].map(t => [t.id, t])).values()].sort((a, b) => a.d < b.d ? 1 : a.d > b.d ? -1 : 0);
       const pace = m ? paceOf(per(m.anio, m.mes - 1)) : 0;
-      return `<div class="ahero"><span class="mut">${esc(cap(ymLabel(r.ym)))} · ${esc(catById(it.c)?.nombre || 'Sin categoría')}${it.auto ? ' · fijo' : ''}</span><b class="num rd ${p > 1 ? 'exp' : ''}">${fe(sp)}</b><span class="mut">de ${fe(a)} · ${left >= 0 ? 'quedan ' + fe(left) : 'te pasas ' + fe(-left)}</span></div><div class="pad">${meterH(p, pace, 10)}</div><p class="note">Lo gastado de la partida sale de los gastos apuntados en su categoría${it.auto ? '; al ser fija, si no hay tickets cuenta su importe entero' : ''}. También cuentan los traspasos que marques con esta partida al apuntarlos o editarlos; un traspaso sin marcar no cuenta. Lo que pone cada uno sale del reparto del mes.</p><div class="pad" style="margin-top:8px"><button class="btn pri" style="width:100%" data-act="new" data-cat="${esc(it.c || '')}">Añadir un gasto a esta categoría</button></div>${list.length ? [...groupDays(list)].map(([d, l]) => dayBlock(d, l)).join('') : '<div class="empty small">Aún no hay gastos ni traspasos marcados en esta partida.</div>'}`;
+      return `<div class="ahero"><span class="mut">${esc(cap(ymLabel(r.ym)))} · ${esc(catById(it.c)?.nombre || 'Sin categoría')}${it.auto ? ' · fijo' : ''}</span><b class="num rd ${p > 1 ? 'exp' : ''}">${fe(sp)}</b><span class="mut">de ${fe(a)} · ${left >= 0 ? 'quedan ' + fe(left) : 'te pasas ' + fe(-left)}</span></div><div class="pad">${meterH(p, pace, 10)}</div><p class="note">Lo gastado de la partida sale de los gastos apuntados en su categoría${it.auto ? '; al ser fija, si no hay tickets cuenta su importe entero' : ''}. Los gastos marcados como «Extra» (fuera de lo presupuestado) no aparecen ni suman aquí ni en ninguna otra partida. También cuentan los traspasos que marques con esta partida al apuntarlos o editarlos; un traspaso sin marcar no cuenta. Lo que pone cada uno sale del reparto del mes.</p><div class="pad" style="margin-top:8px"><button class="btn pri" style="width:100%" data-act="new" data-cat="${esc(it.c || '')}">Añadir un gasto a esta categoría</button></div>${list.length ? [...groupDays(list)].map(([d, l]) => dayBlock(d, l)).join('') : '<div class="empty small">Aún no hay gastos ni traspasos marcados en esta partida.</div>'}`;
     } });
 }
 function openBForm(id, preset){
@@ -1761,9 +1768,17 @@ function searchResults(st){
   const si = n2(sum(res.filter(t => t.t === 'i'), t => t.a)), se = n2(sum(res.filter(t => t.t === 'e'), t => t.a));
   return `<p class="note">${res.length} movimientos · <span class="inc num">${fe(si)}</span> · <span class="exp num">${fe(se)}</span></p>` + [...groupDays(res.slice(0, 300))].map(([d, l]) => dayBlock(d, l)).join('');
 }
+function openSemEdit(id){
+  const s = S.semanas.find(x => String(x.id) === String(id)); if(!s) return;
+  const o = openSheet({ kind: 'semedit', title: `Semana ${s.numero} · presupuesto`,
+    right: '<button class="tb2" data-act="semsave">Guardar</button>',
+    body: () => `<p class="note">Semana ${s.numero}, del ${fdt(s.inicio)} al ${fdt(s.fin)}. Este importe es solo para esta semana: no cambia la partida mensual de comida ni las demás semanas.</p><div class="form"><label class="fr"><span>Presupuesto</span><input data-semv inputmode="decimal" value="${esc(String(s.presupuesto ?? '').replace('.', ','))}" placeholder="0,00"></label></div><p class="note">Lo gastado en esta semana es ${fe(gastoSemana(s))}. Los gastos marcados como «Extra» no cuentan en la semana.</p>` });
+  o.semId = s.id;
+  setTimeout(() => { const i = o.el.querySelector('[data-semv]'); if(i) i.focus(); }, 60);
+}
 function openCats(){
   openSheet({ kind: 'cats', title: 'Categorías', full: true, live: true,
-    body: () => `<div class="list">${S.categorias.map(c => { const n = S.txs.filter(t => t.c === c.id).length; return `<div class="li">${catIcon(catMF(c))}<span class="lt">${esc(c.nombre)}<small>${c.tipo === 'comida' ? 'Comida · se controla por semanas' : c.tipo === 'ahorro' ? 'Ahorro · se apunta como traspaso' : 'Gasto'} · ${n} movimientos</small></span></div>`; }).join('')}</div><p class="note">Las categorías son las del hogar compartido y se usan en el presupuesto, en el diario y en las estadísticas.</p>` });
+    body: () => `<div class="sect" style="padding-top:6px">Añadir categoría de gastos</div><div class="form"><label class="fr"><span>Nombre</span><input id="newCatName" placeholder="Ej. Mascotas, Salud, Coche…" autocomplete="off" enterkeyhint="done"></label><label class="fr"><span>Tipo</span><select id="newCatTipo"><option value="gasto">Gasto</option><option value="comida">Comida · por semanas</option><option value="ahorro">Ahorro · como traspaso</option></select></label></div><div class="pad" style="padding-top:10px"><button class="btn pri" style="width:100%" data-act="catadd">Añadir categoría</button></div><div class="sect">Categorías actuales</div><div class="list">${S.categorias.map(c => { const n = S.txs.filter(t => t.c === c.id).length; return `<div class="li">${catIcon(catMF(c))}<span class="lt">${esc(c.nombre)}<small>${c.tipo === 'comida' ? 'Comida · se controla por semanas' : c.tipo === 'ahorro' ? 'Ahorro · se apunta como traspaso' : 'Gasto'} · ${n} movimientos</small></span></div>`; }).join('')}</div><p class="note">Las categorías son las del hogar compartido y se usan en el presupuesto, en el diario y en las estadísticas. La categoría nueva aparecerá al instante en el editor de gastos y al crear partidas del presupuesto.</p>` });
 }
 function openSubs(){
   openSheet({ kind: 'subs', title: 'Suscripciones', full: true, live: true,
@@ -1885,6 +1900,23 @@ const ACT = {
   gohist: () => { S.tab = 'hist'; render(); $('main').scrollTop = 0; },
   goana: () => { S.tab = 'ana'; render(); $('main').scrollTop = 0; },
   cats: () => openCats(),
+  catadd: async b => {
+    const o = sheetOf(b); if(!o) return;
+    const nombre = (o.el.querySelector('#newCatName')?.value || '').trim();
+    const tipo = o.el.querySelector('#newCatTipo')?.value || 'gasto';
+    if(!nombre) return toast('Ponle un nombre a la categoría');
+    if(catByNom(nombre)) return toast('Ya existe una categoría con ese nombre');
+    try{
+      const orden = Math.max(0, ...S.categorias.map(c => Number(c.orden) || 0)) + 1;
+      const fila = { nombre, tipo, orden };
+      if(DEMO){ await insertar('categorias', { ...fila }); }
+      else {
+        try{ await insertar('categorias', { hogar_id: S.hogar.id, ...fila }); }
+        catch(e1){ if(/hogar_id|column|schema|cache/i.test(e1?.message || '')) await insertar('categorias', { ...fila }); else throw e1; }
+      }
+      render(true); toast(`Categoría «${nombre}» añadida`);
+    }catch(e){ fail(e); }
+  },
   subs: () => openSubs(),
   cat: b => openCat(b.dataset.id),
   /* cuentas */
@@ -1956,6 +1988,32 @@ const ACT = {
     const catComida = catByNom('Comida');
     const pres = n2(sum(delMes(S.partidas, m.id).filter(p => p.categoria_id === catComida?.id), p => p.importe));
     try{ await generarSemanas(m, pres, true); render(); toast('Presupuesto repartido por días'); }catch(e){ fail(e); }
+  },
+  semsetall: async () => {
+    const m = mesActual(); if(!m) return;
+    const v = parseFloat(String($('#semPresInput')?.value || '').replace(',', '.'));
+    if(!(v > 0)) return toast('Escribe un presupuesto semanal mayor que cero');
+    try{
+      const sem = delMes(S.semanas, m.id);
+      if(!sem.length) return toast('Genera primero las semanas del mes');
+      for(const s of sem){
+        const dias = Math.round((pd(s.fin) - pd(s.inicio)) / 864e5) + 1;
+        await guardar('semanas', { id: s.id, presupuesto: n2(v * dias / 7), manual: true }, 'id');
+      }
+      if(!DEMO) await recargar();
+      render(); toast(`Presupuesto semanal aplicado: ${fe(v)} por semana completa`);
+    }catch(e){ fail(e); }
+  },
+  semedit: b => openSemEdit(b.dataset.id),
+  semsave: async b => {
+    const o = sheetOf(b); if(!o || o.semId == null) return;
+    const v = parseFloat(String(o.el.querySelector('[data-semv]')?.value || '').replace(',', '.'));
+    if(!isFinite(v) || v < 0) return toast('Escribe un importe válido para esta semana');
+    try{
+      await guardar('semanas', { id: o.semId, presupuesto: n2(v), manual: true }, 'id');
+      if(!DEMO) await recargar();
+      closeSheet(o); render(true); toast('Presupuesto de la semana actualizado');
+    }catch(e){ fail(e); }
   },
   /* histórico */
   histcsv: () => {
