@@ -425,6 +425,13 @@ textarea.paste{width:100%;min-height:96px;border:1px solid var(--ln);border-radi
      en «Elige una cuenta…» sin ninguna preseleccionada: guardar
      sin elegir no guarda nada. La elección se guarda en el
      dispositivo: nunca se coge otra cuenta en silencio.
+     Y esos saldos solo se enseñan con TODO el histórico cargado:
+     son saldos acumulados (saldo inicial + todos los gastos y
+     movimientos), así que con solo el mes actual en memoria
+     saldría un parcial disfrazado de total — en Resumen salía un
+     saldo y en Cuentas, que sí trae todo, otro distinto. Sin el
+     histórico completo, el Resumen muestra «—» con aviso de
+     carga incompleta hasta tenerlo todo, igual que Cuentas.
    · Carga por meses (perezosa): al entrar solo se trae lo básico
      (hogar, personas, categorías, la lista de meses, cuentas) y
      los datos del MES ACTUAL (cargarInicial/cargarMes). El resto
@@ -432,9 +439,11 @@ textarea.paste{width:100%;min-height:96px;border:1px solid var(--ln);border-radi
      la primera vez que se navega a él (asegurarMes, desde las
      flechas y los saltos de mes) y se queda ya en memoria. Las
      vistas que por fuerza miran todo el histórico (Cuentas y su
-     patrimonio, Histórico, Análisis, Tendencias, el buscador, el
-     detalle de una cuenta o categoría y la copia de seguridad)
-     piden la carga completa solo al abrirlas (asegurarTodo).
+     patrimonio, el Resumen — por los saldos acumulados de
+     «¿Cubro lo que queda?» —, Histórico, Análisis, Tendencias,
+     el buscador, el detalle de una cuenta o categoría y la copia
+     de seguridad) piden la carga completa solo al abrirlas
+     (asegurarTodo).
      Tras escribir, recargar() solo refresca los meses ya
      cargados, no todo el histórico.
    · La copia de seguridad (JSON) se puede restaurar desde Más →
@@ -517,7 +526,7 @@ const S = {
      partidas, semanas, gastos y movimientos de ese mes) ya están en
      memoria, promesas en curso para no pedir dos veces el mismo mes
      y si ya se trajo el histórico completo. */
-  loadedMes: new Set(), cargandoMes: {}, todoCargado: false,
+  loadedMes: new Set(), cargandoMes: {}, todoCargado: false, cargandoTodo: null,
   /* vista, como en Mis Finanzas */
   tab: 'tx', txv: 'day', st: 'res', sm: 'm', stype: 'e',
   y: 2026, m: 0, cal: null, nwr: 24, nwm: 't',
@@ -1190,10 +1199,22 @@ async function asegurarMes(y, m){
   const mr = S.meses.find(x => x.anio === y && x.mes === m + 1);
   if(mr && !S.loadedMes.has(mr.id)){ await cargarMes(mr); derive(); }
 }
-/* Garantiza el histórico completo (vistas globales y copia). */
+/* ¿Está en pantalla el Resumen mensual? Es la vista que enseña los
+   saldos ACUMULADOS de Pluxee y Abanca («¿Cubro lo que queda?»), así
+   que necesita todo el histórico, como Cuentas: con solo el mes
+   actual en memoria, saldoCuenta sumaría saldo inicial + ese mes y
+   ese parcial se enseñaría como si fuera el total. */
+const resumenConSaldos = () => S.tab === 'st' && S.st === 'res' && S.sm === 'm';
+/* Garantiza el histórico completo (vistas globales y copia).
+   Con promesa en curso compartida: dos peticiones a la vez (p. ej.
+   el toque en la pestaña y el repintado del Resumen) no descargan
+   el histórico dos veces. */
 async function asegurarTodo(){
   if(DEMO || S.todoCargado) return;
-  await cargarTodo(); derive();
+  if(S.cargandoTodo) return S.cargandoTodo;
+  const p = (async () => { await cargarTodo(); derive(); })();
+  S.cargandoTodo = p;
+  try{ await p; } finally { if(S.cargandoTodo === p) S.cargandoTodo = null; }
 }
 /* Tras escribir: refresca la base y SOLO los meses ya cargados
    (más el visible), sin volver a traer todo el histórico. */
@@ -1599,6 +1620,14 @@ function body(){
     asegurarMes(S.y, S.m).then(() => render()).catch(fail);
     return h + `<div class="empty"><div class="spin"></div><b>Cargando ${esc(MES[S.m])}…</b>Solo se descarga este mes; el resto del histórico, cuando lo pidas.</div>`;
   }
+  /* Resumen con saldos acumulados y aún sin todo el histórico (se
+     ha llegado sin pasar por un camino que lo pidiera, p. ej. un
+     repintado tras escribir): se pide ahora y al terminar se
+     repinta con los saldos reales. Mientras tanto, resView()
+     enseña «—» con aviso de carga incompleta, nunca el parcial. */
+  if(!DEMO && resumenConSaldos() && !S.todoCargado && !S.cargandoTodo){
+    asegurarTodo().then(() => render()).catch(e => console.error(e));
+  }
   return h + ({ tx: txBody, st: stBody, bu: buBody, ac: acBody, mo: moBody, comida: comidaBody, hist: histBody, ana: anaBody })[S.tab]();
 }
 function render(keep){
@@ -1760,11 +1789,19 @@ function resView(){
    * «queda por pagar» por partidas: la marcada pagada aporta 0 y la no
    * pagada, su presupuesto menos lo apuntado de verdad (ver pendienteMes). */
   const cob = cuentasCobertura();
+  /* Saldos ACUMULADOS: solo valen con TODO el histórico en memoria.
+     Con solo el mes actual cargado, S.bal suma saldo inicial + ese
+     mes y parece un total cuando no lo es: en Resumen salía un
+     saldo y en Cuentas — que sí trae todo — otro. Sin histórico
+     completo no se enseña ningún número como total: «—» y aviso
+     de carga incompleta, como cuando falta una cuenta. */
+  const incompleto = !S.todoCargado;
   const disponible = saldoCobertura();
   const cobertura = n2(disponible - pendiente);
   const saldoPlu = cob.pluxee ? n2(S.bal[cob.pluxee.id] || 0) : 0;
   const saldoAba = cob.abanca ? n2(S.bal[cob.abanca.id] || 0) : 0;
   const faltaCob = cob.faltaPluxee || cob.faltaAbanca;
+  const sinTotal = faltaCob || incompleto;
   const conPartida = new Set(delMes(S.partidas, m.id).map(p => p.categoria_id));
   const gm = delMes(S.gastos, m.id);
   const desvio = n2(sum(gm.filter(g => g.extra || !conPartida.has(g.categoria_id)), g => g.importe));
@@ -1777,7 +1814,7 @@ function resView(){
   delMes(S.semanas, m.id).forEach(s => { const g = gastoSemana(s); if(+s.presupuesto > 0 && g > +s.presupuesto + .004)
     avisos.push({ l: 'warn', icon: 'alert', html: `La <b>semana ${s.numero}</b> (${s.inicio.slice(8)}–${s.fin.slice(8)}) se pasó ${fe(g - +s.presupuesto)} del presupuesto de comida` }); });
   if(c.restante < 0) avisos.push({ l: 'bad', icon: 'alert', html: `El gasto del mes supera el presupuesto en <b>${fe(-c.restante)}</b>` });
-  if(!faltaCob && cobertura < 0) avisos.push({ l: 'bad', icon: 'alert', html: `Lo que queda por pagar (<b>${fe(pendiente)}</b>) supera lo que tienes entre ${esc(cob.pluxee?.nombre || 'la Pluxee')} y ${esc(cob.abanca?.nombre || 'Abanca')} (<b>${fe(disponible)}</b>): faltan <b>${fe(-cobertura)}</b>. Recorta partidas o trae dinero del ahorro` });
+  if(!sinTotal && cobertura < 0) avisos.push({ l: 'bad', icon: 'alert', html: `Lo que queda por pagar (<b>${fe(pendiente)}</b>) supera lo que tienes entre ${esc(cob.pluxee?.nombre || 'la Pluxee')} y ${esc(cob.abanca?.nombre || 'Abanca')} (<b>${fe(disponible)}</b>): faltan <b>${fe(-cobertura)}</b>. Recorta partidas o trae dinero del ahorro` });
 
   const csE = { tot: c.gasto, rows: c.filas.filter(f => f.gasto > 0).map(f => ({ c: f.cat?.id, v: f.gasto, p: c.gasto ? f.gasto / c.gasto : 0 })) };
   /* AVISO de cuentas sin identificar: bien visible, en lo alto del
@@ -1785,16 +1822,21 @@ function resView(){
      qué falta y que NO se ha cogido ninguna otra cuenta en su
      lugar; el cálculo queda incompleto hasta elegirla a mano. */
   let h = '';
+  if(incompleto){
+    h += `<div class="banner" style="text-align:left"><span class="ci">${ic('alert')}</span><span class="t">Saldos de ${esc(cob.pluxee?.nombre || 'la Pluxee')} y ${esc(cob.abanca?.nombre || 'Abanca')} aún incompletos: estoy cargando todo el histórico. Hasta tenerlo todo, «¿Cubro lo que queda?» sale con «—», no con el saldo parcial de un solo mes.</span></div>`;
+  }
   if(faltaCob){
     const queFaltaTop = cob.faltaPluxee && cob.faltaAbanca ? 'la Pluxee ni Abanca' : cob.faltaPluxee ? 'la Pluxee' : 'Abanca';
     h += `<button class="banner" data-act="cobfocus" style="text-align:left"><span class="ci">${ic('alert')}</span><span class="t">No encuentro ${queFaltaTop} por su nombre. No he usado ninguna otra cuenta en su lugar: «¿Cubro lo que queda?» está incompleto hasta que la elijas a mano. Toca para elegirla.</span>${ic('chr')}</button>`;
   }
-  h += `<div class="card"><div class="hero"><div><span class="sub">${year ? 'Balance del año' : 'Presupuesto del mes'}</span><b class="big num rd">${fe(c.presupuesto)}</b><span class="sub">Gastado <span class="exp num">${fm(c.gasto)}</span> · Queda <span class="num ${c.restante < 0 ? 'exp' : 'inc'}">${fm(c.restante)}</span></span><span class="sub">Ingresos del hogar <span class="inc num">${fm(rep.totalIngresos)}</span> · Desvío fuera del presupuesto <span class="num ${desvio > 0 ? 'exp' : ''}">${fm(desvio)}</span></span></div><span class="chip2 ${faltaCob ? 'bad' : cobertura < 0 ? 'bad' : 'good'}">${faltaCob ? 'Elige las cuentas' : cobertura < 0 ? 'No cubre' : 'Cubre'}${faltaCob ? '' : ' lo que queda'}</span></div></div>`;
-  h += `<div class="card kpis"><div class="kpi"><span>¿Cubro lo que queda?</span><b class="num ${faltaCob ? '' : cobertura < 0 ? 'exp' : 'okc'}">${faltaCob ? '—' : fm(cobertura)}</b></div><div class="kpi"><span>Queda por pagar</span><b class="num">${fm(pendiente)}</b></div><div class="kpi"><span>Comida · ${fm(gasComida)} de ${fm(presComida)}</span><b class="num ${presComida - gasComida < 0 ? 'exp' : ''}">${fm(presComida - gasComida)}</b></div></div>`;
+  h += `<div class="card"><div class="hero"><div><span class="sub">${year ? 'Balance del año' : 'Presupuesto del mes'}</span><b class="big num rd">${fe(c.presupuesto)}</b><span class="sub">Gastado <span class="exp num">${fm(c.gasto)}</span> · Queda <span class="num ${c.restante < 0 ? 'exp' : 'inc'}">${fm(c.restante)}</span></span><span class="sub">Ingresos del hogar <span class="inc num">${fm(rep.totalIngresos)}</span> · Desvío fuera del presupuesto <span class="num ${desvio > 0 ? 'exp' : ''}">${fm(desvio)}</span></span></div><span class="chip2 ${sinTotal ? 'bad' : cobertura < 0 ? 'bad' : 'good'}">${incompleto ? 'Carga incompleta' : faltaCob ? 'Elige las cuentas' : cobertura < 0 ? 'No cubre' : 'Cubre'}${sinTotal ? '' : ' lo que queda'}</span></div></div>`;
+  h += `<div class="card kpis"><div class="kpi"><span>¿Cubro lo que queda?</span><b class="num ${sinTotal ? '' : cobertura < 0 ? 'exp' : 'okc'}">${sinTotal ? '—' : fm(cobertura)}</b></div><div class="kpi"><span>Queda por pagar</span><b class="num">${fm(pendiente)}</b></div><div class="kpi"><span>Comida · ${fm(gasComida)} de ${fm(presComida)}</span><b class="num ${presComida - gasComida < 0 ? 'exp' : ''}">${fm(presComida - gasComida)}</b></div></div>`;
   /* Desglose SIEMPRE visible: de qué dos cuentas sale el «¿Cubro?»,
      con el saldo de cada una, para poder comprobarlo de un vistazo.
      La que falta NO se disfraza de 0 €: sale «sin identificar». */
-  h += faltaCob
+  h += incompleto
+    ? `<p class="note">«¿Cubro lo que queda?» sale solo de estas dos cuentas: <b>${esc(cob.pluxee?.nombre || 'Pluxee')}</b> — + <b>${esc(cob.abanca?.nombre || 'Abanca')}</b> —, frente a los ${fe(pendiente)} que quedan por pagar. Aún no tengo todo el histórico en memoria, así que no enseño el saldo parcial de este mes como si fuera el total: en cuanto esté todo cargado, aquí saldrán los mismos saldos que en Cuentas.</p>`
+    : faltaCob
     ? `<p class="note">«¿Cubro lo que queda?» sale solo de estas dos cuentas: <b>${esc(cob.pluxee?.nombre || 'Pluxee')}</b> ${cob.pluxee ? fe(saldoPlu) : '<b>sin identificar</b>'} + <b>${esc(cob.abanca?.nombre || 'Abanca')}</b> ${cob.abanca ? fe(saldoAba) : '<b>sin identificar</b>'}, frente a los ${fe(pendiente)} que quedan por pagar. Hasta que elijas la que falta aquí abajo, no hay total: no voy a inventarlo con otra cuenta.</p>`
     : `<p class="note">«¿Cubro lo que queda?» sale solo de estas dos cuentas: <b>${esc(cob.pluxee?.nombre || 'Pluxee')}</b> ${fe(saldoPlu)} + <b>${esc(cob.abanca?.nombre || 'Abanca')}</b> ${fe(saldoAba)} = <b>${fe(disponible)}</b>, frente a los ${fe(pendiente)} que quedan por pagar.</p>`;
   if(faltaCob){
@@ -2428,22 +2470,27 @@ const ACT = {
   'confirm-ok': b => { const o = sheetOf(b); const fn = o.onOk; closeSheet(o); if(fn) fn(); },
   tab: async b => { S.tab = b.dataset.v;
     /* Cuentas (saldos y patrimonio), Histórico y Análisis miran
-       todo el histórico: se trae completo solo al abrirlas */
+       todo el histórico: se trae completo solo al abrirlas. El
+       Resumen también: sus saldos de Pluxee y Abanca son
+       acumulados, así que no se abre con solo el mes actual. */
     if(['ac', 'hist', 'ana'].includes(S.tab)) await asegurarTodo();
-    else if(S.tab === 'st' && (S.sm === 'y' || S.st === 'tre')) await asegurarTodo();
+    else if(S.tab === 'st' && (S.sm === 'y' || S.st === 'tre' || S.st === 'res')) await asegurarTodo();
     else if(S.tab === 'tx' && S.txv === 'mon') await asegurarTodo();
     else await asegurarMes(S.y, S.m);
     render(); $('main').scrollTop = 0; },
   per: async b => { const d = +b.dataset.d;
     if(yearMode()){ S.y += d; await asegurarTodo(); }
     else { let m = S.m + d, y = S.y; if(m < 0){ m = 11; y--; } if(m > 11){ m = 0; y++; } S.m = m; S.y = y;
-      /* el mes al que se navega se descarga ahora, y solo él */
-      await asegurarMes(S.y, S.m); }
+      /* el mes al que se navega se descarga ahora, y solo él;
+         en el Resumen manda el histórico completo (saldos
+         acumulados), no solo ese mes */
+      if(resumenConSaldos()) await asegurarTodo();
+      else await asegurarMes(S.y, S.m); }
     render(); },
-  goper: async b => { S.y = +b.dataset.y; S.m = +b.dataset.m; if(S.tab === 'hist' || S.tab === 'ana') S.tab = 'st'; await asegurarMes(S.y, S.m); render(); $('main').scrollTop = 0; },
+  goper: async b => { S.y = +b.dataset.y; S.m = +b.dataset.m; if(S.tab === 'hist' || S.tab === 'ana') S.tab = 'st'; if(resumenConSaldos()) await asegurarTodo(); else await asegurarMes(S.y, S.m); render(); $('main').scrollTop = 0; },
   gomonth: async b => { S.m = +b.dataset.m; S.txv = 'day'; await asegurarMes(S.y, S.m); render(); },
   txv: async b => { S.txv = b.dataset.v; if(S.txv === 'mon') await asegurarTodo(); render(true); },
-  st: async b => { S.st = b.dataset.v; if(S.st === 'tre' || S.sm === 'y') await asegurarTodo(); render(true); },
+  st: async b => { S.st = b.dataset.v; if(S.st === 'tre' || S.st === 'res' || S.sm === 'y') await asegurarTodo(); render(true); },
   stype: b => { S.stype = b.dataset.v; render(true); },
   smode: async () => { S.sm = S.sm === 'm' ? 'y' : 'm'; if(S.sm === 'y') await asegurarTodo(); render(); },
   calday: b => { S.cal = b.dataset.v; render(true); },
@@ -2590,7 +2637,7 @@ const ACT = {
       }catch(e){ fail(e); }
     }, true);
   },
-  gores: () => { S.tab = 'st'; S.st = 'res'; render(); $('main').scrollTop = 0; },
+  gores: async () => { S.tab = 'st'; S.st = 'res'; await asegurarTodo(); render(); $('main').scrollTop = 0; },
   gobud: () => { S.tab = 'bu'; render(); $('main').scrollTop = 0; },
   gocomida: () => { S.tab = 'comida'; render(); $('main').scrollTop = 0; },
   gohist: async () => { await asegurarTodo(); S.tab = 'hist'; render(); $('main').scrollTop = 0; },
