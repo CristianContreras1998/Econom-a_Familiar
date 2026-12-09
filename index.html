@@ -383,25 +383,27 @@ textarea.paste{width:100%;min-height:96px;border:1px solid var(--ln);border-radi
    · Los datos viven en Supabase (hogar compartido de Cristian y Paloma).
    · El libro único mezcla gastos (tabla gastos) e ingresos/traspasos
      (tabla movimientos): el traspaso no cuenta como ingreso ni gasto.
-   · El presupuesto son las partidas del mes; en el detalle, el
-     contador y lo gastado de cada partida SOLO aparecen y cuentan
-     los gastos (y traspasos) marcados explícitamente para esa
-     partida en el editor (marca [[p:id]] en su descripción). Un
-     gasto sin marcar no aparece ni cuenta en ninguna partida:
-     solo suma en el total de su categoría (calculoMes).
+   · El presupuesto son las partidas del mes. Todo gasto del mes
+     sale y cuenta en UNA partida: si el usuario lo marcó para una
+     partida en el editor (marca [[p:id]] en su descripción), va a
+     esa; si no lleva marca, va automáticamente a una partida de SU
+     CATEGORÍA (si la categoría solo tiene una, a esa; si tiene
+     varias, a la que encaja por nombre o por importe). Así, lo
+     apuntado antes de que existiera la marca —que no lleva ninguna—
+     vuelve a salir en su partida en vez de dejarla a 0, y ningún
+     gasto se duplica en dos partidas a la vez. Los «Extra» no
+     cuentan en ninguna partida. Un traspaso suelto (sin categoría)
+     solo cuenta cuando el usuario lo marca con una partida.
    · Cada partida puede marcarse «pagada». La marca viaja al final de
      su etiqueta («[[pagada]]», invisible en pantalla) porque la tabla
      partidas no tiene columna para ello. Marcarla NO toca el
      presupuesto, ni el gasto, ni el reparto ni lo que se lleva cada
-     uno: solo cambia «Queda por pagar», que es el presupuesto aún no
-     hecho de verdad (sin el estimado de las fijas): la partida pagada
-     aporta 0 aunque su ticket sea por menos de lo presupuestado, y la
-     no pagada aporta su importe menos lo apuntado de verdad en ella.
-     Un traspaso solo cuenta como presupuesto cumplido cuando el
-     usuario lo marca con una partida en el editor: la marca viaja en
-     la descripción del movimiento ([[p:id]], invisible en pantalla)
-     porque la tabla movimientos no tiene columna de partida; sin
-     marca, el traspaso no cuenta en ninguna partida.
+     uno, y NO esconde ningún gasto de su detalle: solo cambia
+     «Queda por pagar», que es el presupuesto aún no hecho de verdad
+     (sin el estimado de las fijas): la partida pagada aporta 0
+     aunque su ticket sea por menos de lo presupuestado, y la no
+     pagada aporta su importe menos lo apuntado en ella (lo marcado
+     para ella más lo de su categoría asignado a ella).
    · El reparto: cada uno pone su parte del presupuesto según su
      sueldo (proporcional, a medias o porcentaje a mano), con su
      Pluxee de transporte y de comida, y de ahí sale lo que se lleva
@@ -521,6 +523,10 @@ const S = {
   y: 2026, m: 0, cal: null, nwr: 24, nwm: 't',
   /* derivados, con la forma de Mis Finanzas */
   txs: [], bal: {}, bud: {}, budIdx: new Map(), bspent: new Map(), bcnt: new Map(), breal: new Map(),
+  /* asignación efectiva gasto→partida y traspaso suelto→partida
+     (la calcula derive(): manda la marca explícita y, sin marca,
+     la categoría del gasto; ver el comentario de derive) */
+  bDeGasto: new Map(), bDeMov: new Map(),
 };
 const PROYECTO = {
   url: 'https://wsegcdrgntqvnafzbimt.supabase.co',
@@ -702,11 +708,11 @@ function pendienteMes(mid){
        lo presupuestado (nada de restos fantasma: luz de 90 € con
        ticket de 70 €, al marcarla pagada quedan 0 €, no 20 €).
      · partida sin marcar → su importe menos lo apuntado DE VERDAD en
-       ella (S.breal: solo los gastos y traspasos marcados para esa
-       partida; un gasto sin marcar de su categoría no le resta nada,
-       y el estimado «fijo» que calculoMes usa para el total de la
-       categoría tampoco). El alquiler sin ticket y sin marcar queda
-       por pagar entero.
+       ella (S.breal: lo marcado para ella más lo de su categoría que
+       derive() le asigna automáticamente; el estimado «fijo» que
+       calculoMes usa para el total de la categoría no cuenta). El
+       alquiler sin ningún ticket de su categoría asignado a él y sin
+       marcar queda por pagar entero.
      Se excluye el ahorro, que no es una factura por pagar sino un
      traspaso. El presupuesto, el gasto y el reparto no se tocan. */
   return n2(sum(delMes(S.partidas, mid).filter(p => !esCatAhorro(catById(p.categoria_id))), p => {
@@ -804,20 +810,34 @@ function derive(){
   S.txs = out;
   S.bal = {};
   for(const c of S.cuentas || []) S.bal[c.id] = saldoCuenta(c).saldo;
-  /* presupuesto con la forma de Mis Finanzas: partidas por mes y gasto
-     de cada partida. SOLO LOS MARCADOS: lo gastado, el contador y el
-     detalle de cada partida salen únicamente de los gastos y traspasos
-     marcados explícitamente para esa partida. Un gasto sin marcar no
-     se reparte ni se cuenta en ninguna partida: queda solo en el
-     total de su categoría (calculoMes, que no se toca). */
+  /* Presupuesto con la forma de Mis Finanzas: partidas por mes y
+     gasto de cada partida. ASIGNACIÓN de cada gasto a UNA partida:
+     1) si el gasto lleva marca explícita ([[p:id]]), va a esa
+        partida, aunque sea de otra categoría;
+     2) sin marca, va a una partida de SU categoría en su mes: si la
+        categoría solo tiene una partida, a esa; si tiene varias, a
+        la que encaja — primero por nombre (la nota menciona la
+        partida, p. ej. «Luz») y, si ninguna encaja por nombre, a la
+        de menor margen que aún cubre el importe (la de 60 € va a
+        Luz, 90 €, antes que a Alquiler, 850 €).
+     Antes solo contaba el caso 1) y TODO lo apuntado sin marca
+     (el histórico entero) dejó de salir: las partidas salían a 0
+     sin que se hubiera borrado nada. Con la asignación automática
+     cada gasto vuelve a salir en su partida, en una sola (nunca
+     duplicado en dos partidas de la misma categoría), y la marca
+     explícita sigue mandando para corregir la automática. Los
+     «Extra» no cuentan en ninguna partida, como siempre. Los
+     traspasos sueltos no tienen categoría: solo cuentan los
+     marcados por el usuario con una partida, por su importe. */
   S.bud = {}; S.budIdx = new Map(); S.bspent = new Map(); S.bcnt = new Map(); S.breal = new Map();
-  /* traspasos marcados por el usuario con una partida: solo esos
-     cuentan como cumplido de su partida, por su importe */
+  S.bDeGasto = new Map(); S.bDeMov = new Map();
+  const normTxt = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const marcados = new Map();
   for(const t of S.txs){
     if(t.t === 'x' && t.b && !t.gastoId){
       const k = String(t.b), cur = marcados.get(k) || { total: 0, n: 0 };
       cur.total = n2(cur.total + t.a); cur.n++; marcados.set(k, cur);
+      S.bDeMov.set(String(t.movId), k);
     }
   }
   for(const m of S.meses){
@@ -828,31 +848,55 @@ function derive(){
     })).sort((a, b) => (a.orden || 0) - (b.orden || 0));
     const ym = `${m.anio}-${pad(m.mes)}`;
     S.bud[ym] = { items, inc: null, mesRow: m, calc };
-    /* Gastos marcados con una partida concreta (marca [[p:id]] en la
-       descripción del gasto): SOLO esos van a su partida. Los gastos
-       sin marca NO se reparten, NO aparecen en el detalle de ninguna
-       partida y NO cuentan como movimiento en ninguna: solo suman
-       en el total de su categoría (calculoMes). Los «Extra» tampoco
-       cuentan en ninguna partida, como hasta ahora. */
+    const porId = new Map(items.map(it => [String(it.id), it]));
+    const porCat = new Map();
+    for(const it of items){ const k = String(it.c); if(!porCat.has(k)) porCat.set(k, []); porCat.get(k).push(it); }
+    const asignado = new Map();
+    const sumarA = (it, importe) => {
+      const k = String(it.id), cur = asignado.get(k) || { total: 0, n: 0 };
+      cur.total = n2(cur.total + importe); cur.n++; asignado.set(k, cur);
+    };
     const gmAll = delMes(S.gastos, m.id).filter(g => !g.extra);
-    const marcadoGasto = new Map();
+    /* primero los marcados: su partida queda fijada antes de que la
+       asignación automática reparta el resto */
+    const sinMarca = [];
     for(const g of gmAll){
       const pm = parseMarca(g.descripcion);
-      if(!pm.b) continue;
-      const k = String(pm.b), cur = marcadoGasto.get(k) || { total: 0, n: 0 };
-      cur.total = n2(cur.total + +g.importe); cur.n++; marcadoGasto.set(k, cur);
+      const dest = pm.b ? porId.get(String(pm.b)) : null;
+      if(dest){ sumarA(dest, +g.importe); S.bDeGasto.set(String(g.id), String(dest.id)); }
+      else sinMarca.push(g);
+    }
+    /* después, los sin marca: una sola partida de su categoría */
+    for(const g of sinMarca){
+      const cands = porCat.get(String(g.categoria_id)) || [];
+      if(!cands.length) continue;
+      let dest = null;
+      if(cands.length === 1) dest = cands[0];
+      else {
+        const nota = ' ' + normTxt(parseMarca(g.descripcion).clean) + ' ';
+        dest = cands.find(it => { const e = normTxt(it.n); return e.length >= 3 && nota.includes(e); }) || null;
+        if(!dest){
+          const margen = it => n2((+it.a || 0) - (asignado.get(String(it.id))?.total || 0));
+          const cubren = cands.filter(it => margen(it) >= +g.importe - .004)
+                              .sort((a, b) => margen(a) - margen(b));
+          dest = cubren[0] || cands.slice().sort((a, b) => margen(b) - margen(a))[0];
+        }
+      }
+      if(dest){ sumarA(dest, +g.importe); S.bDeGasto.set(String(g.id), String(dest.id)); }
     }
     items.forEach(it => {
-      const mkG = marcadoGasto.get(String(it.id));
+      const as = asignado.get(String(it.id));
       const mkT = marcados.get(String(it.id));
-      const total = n2((mkG ? mkG.total : 0) + (mkT ? mkT.total : 0));
-      const n = (mkG ? mkG.n : 0) + (mkT ? mkT.n : 0);
+      const total = n2((as ? as.total : 0) + (mkT ? mkT.total : 0));
+      const n = (as ? as.n : 0) + (mkT ? mkT.n : 0);
       S.bspent.set(it.id, total);
       S.bcnt.set(it.id, n);
       /* Lo apuntado DE VERDAD en cada partida (para «Queda por
-         pagar»): exactamente lo mismo, solo lo marcado. El estimado
+         pagar»): exactamente lo mismo que lo gastado. El estimado
          de las partidas fijas/auto que usa el total de la categoría
-         NO cuenta como hecho en ninguna partida. */
+         NO cuenta como hecho en ninguna partida. Marcar la partida
+         «pagada» no cambia nada de esto: solo pone su «Queda por
+         pagar» a 0 en pendienteMes, sin esconder gasto alguno. */
       S.breal.set(it.id, total);
       S.budIdx.set(it.id, { it, ym, mesRow: m });
       S.budIdx.set(String(it.id), { it, ym, mesRow: m });
@@ -860,6 +904,12 @@ function derive(){
     /* ingresos previstos del mes = la suma de los sueldos apuntados */
     const rep = reparto(m, calc.presupuesto);
     S.bud[ym].inc = rep.totalIngresos > 0 ? rep.totalIngresos : null;
+  }
+  /* Partida efectiva de cada movimiento del diario (para enseñar
+     «Presupuesto: X» también en los asignados automáticamente) */
+  for(const t of S.txs){
+    t.bEff = t.gastoId != null ? (S.bDeGasto.get(String(t.gastoId)) || '')
+           : (t.movId != null && t.t === 'x' ? (S.bDeMov.get(String(t.movId)) || '') : '');
   }
 }
 const catOf = id => { const c = catById(id); return c ? catMF(c) : null; };
@@ -1604,9 +1654,9 @@ function dayBlock(d, list){
 }
 function trRow(t, right, noAcc){
   let icon, title, sub, c = '', amt = fm(t.a);
-  if(t.t === 'x'){ icon = `<span class="ci" style="--k:#8a8a8a">${ic('swap')}</span>`; title = `${accName(t.ac)} → ${accName(t.to)}`; const rp = t.b ? (S.budIdx.get(String(t.b)) || S.budIdx.get(t.b)) : null; sub = 'Traspaso' + (rp ? ' · Presupuesto: ' + rp.it.n : '') + (t.n ? ' · ' + t.n : ''); }
+  if(t.t === 'x'){ icon = `<span class="ci" style="--k:#8a8a8a">${ic('swap')}</span>`; title = `${accName(t.ac)} → ${accName(t.to)}`; const rpB = t.b || t.bEff; const rp = rpB ? (S.budIdx.get(String(rpB)) || S.budIdx.get(rpB)) : null; sub = 'Traspaso' + (rp ? ' · Presupuesto: ' + rp.it.n : '') + (t.n ? ' · ' + t.n : ''); }
   else if(t.t === 'i'){ icon = `<span class="ci" style="--k:#4dabf7">${ic('down')}</span>`; title = t.n || 'Ingreso'; sub = 'Ingreso → ' + accName(t.ac); c = 'inc'; amt = '+' + fm(t.a); }
-  else { const cat = catOf(t.c), lab = catLabel(t); icon = catIcon(cat); title = t.n || lab; sub = noAcc ? (t.n ? lab : '') : (t.n ? lab + ' · ' : '') + accName(t.ac); const rp2 = t.b ? (S.budIdx.get(String(t.b)) || S.budIdx.get(t.b)) : null; if(rp2) sub += ' · Presupuesto: ' + rp2.it.n; if(t.comida) sub += ' · ' + (COMIDAS.find(x => x[0] === t.comida)?.[1] || t.comida); if(t.extra) sub += ' · extra'; c = 'exp'; amt = '−' + fm(t.a); }
+  else { const cat = catOf(t.c), lab = catLabel(t); icon = catIcon(cat); title = t.n || lab; sub = noAcc ? (t.n ? lab : '') : (t.n ? lab + ' · ' : '') + accName(t.ac); const rp2B = t.b || t.bEff; const rp2 = rp2B ? (S.budIdx.get(String(rp2B)) || S.budIdx.get(rp2B)) : null; if(rp2) sub += ' · Presupuesto: ' + rp2.it.n; if(t.comida) sub += ' · ' + (COMIDAS.find(x => x[0] === t.comida)?.[1] || t.comida); if(t.extra) sub += ' · extra'; c = 'exp'; amt = '−' + fm(t.a); }
   return `<button class="tr" data-act="edit" data-id="${esc(t.id)}">${icon}<span class="tm"><b>${esc(title)}</b><small>${esc(sub)}</small></span>${right || `<span class="ta num ${c}">${amt}</span>`}</button>`;
 }
 const fcal = v => v >= 1000 ? NF0.format(v) : fm(v);
@@ -1790,7 +1840,7 @@ function buBody(){
   const ym = bkey(S.y, S.m), P = per(S.y, S.m), b = budOf(ym);
   if(!b.items.length){
     const prev = mesPrevio(S.y, S.m + 1);
-    return `<div class="empty"><b>Sin presupuesto en ${esc(MES[S.m])}</b>Crea partidas con lo que pensáis gastar este mes; al apuntar un gasto, solo contará en la partida que marques para él.<div class="stack">${prev ? `<button class="btn pri" data-act="bcopyfrom">Copiar de ${esc(cap(MES[prev.mes - 1]))} ${prev.anio}</button>` : ''}<button class="btn ${prev ? 'sec' : 'pri'}" data-act="bnew">Crear una partida</button></div></div>`;
+    return `<div class="empty"><b>Sin presupuesto en ${esc(MES[S.m])}</b>Crea partidas con lo que pensáis gastar este mes; cada gasto contará en la partida que marques para él o, sin marca, en una partida de su categoría.<div class="stack">${prev ? `<button class="btn pri" data-act="bcopyfrom">Copiar de ${esc(cap(MES[prev.mes - 1]))} ${prev.anio}</button>` : ''}<button class="btn ${prev ? 'sec' : 'pri'}" data-act="bnew">Crear una partida</button></div></div>`;
   }
   const t = bTotals(ym), pace = paceOf(P), p = t.plan ? t.spent / t.plan : 0, left = r2(t.plan - t.spent), td = todayS(), cur = td >= P.s && td < P.e;
   let extra;
@@ -2025,12 +2075,12 @@ function edBody(){
   <p class="note">${T === 'x' ? 'Un traspaso no cuenta como ingreso ni como gasto: solo cambia el dinero de cuenta. Si lo marcas con una partida en «Presupuesto», contará como cumplido en esa partida por su importe; sin marcar, no cuenta como presupuesto.'
     : T === 'i' ? 'Si marcas de quién es el sueldo, se apunta también en el reparto de ese mes (Estad. → Quién pone qué), para ver cuánto se lleva cada uno.'
     : deAhorro ? 'El ahorro no se gasta: sale de una cuenta y entra en la otra, y en el diario se ve como un traspaso.'
-    : 'El gasto se apunta en el mes de su fecha. Si eliges una partida en «Presupuesto», contará solo en esa partida; si no marcas ninguna, no aparecerá ni contará en ninguna partida: solo sumará en el total de su categoría. Si marcas «Extra», queda fuera de lo presupuestado: seguirá en el diario y en los totales del mes, pero no aparecerá ni sumará en ninguna partida ni en el presupuesto semanal de comida.'}</p>`;
+    : 'El gasto se apunta en el mes de su fecha. Si eliges una partida en «Presupuesto», contará en esa partida; si no eliges ninguna, contará automáticamente en una partida de su categoría. Si marcas «Extra», queda fuera de lo presupuestado: seguirá en el diario y en los totales del mes, pero no aparecerá ni sumará en ninguna partida ni en el presupuesto semanal de comida.'}</p>`;
 }
 function bRowEd(){
   const r = E.b ? (S.budIdx.get(String(E.b)) || S.budIdx.get(E.b)) : null;
   const sug = !E.b ? matchBud() : null;
-  const ph = E.t === 'x' ? '<span class="mut">Sin marcar · no cuenta</span>' : '<span class="mut">Sin partida · solo en su categoría</span>';
+  const ph = E.t === 'x' ? '<span class="mut">Sin marcar · no cuenta</span>' : '<span class="mut">Automático · por su categoría</span>';
   return `<button class="fr ${E.mode === 'b' ? 'act' : ''}" data-act="ed-mode" data-v="b"><span>Presupuesto</span><b>${r ? `${esc(r.it.n)} <span class="mut">· quedan ${fm(r2((+r.it.a || 0) - (S.bspent.get(r.it.id) || 0)))}</span>` : sug ? `<span style="color:var(--acc)">¿Va a «${esc(sug.n)}»?</span>` : ph}</b>${ic('chr')}</button>`;
 }
 function matchBud(){
@@ -2054,7 +2104,7 @@ function catPicker(){
 }
 function budPicker(){
   const ym = String(E.d || '').slice(0, 7), items = budOf(ym).items.slice();
-  return `<div class="pk"><div class="pkh"><b>Partidas de ${esc(ymLabel(ym))}</b><button class="tb2" data-act="ed-mode" data-v="save">Listo</button></div><div class="pkb"><button class="pi ${!E.b ? 'on' : ''}" data-act="ed-b" data-v=""><span>${E.t === 'x' ? 'Sin partida · no cuenta como presupuesto' : 'Sin partida · solo en el total de su categoría'}</span></button>${items.map(it => { const left = r2((+it.a || 0) - (S.bspent.get(it.id) || 0)); return `<button class="pi ${String(E.b) === String(it.id) ? 'on' : ''}" data-act="ed-b" data-v="${esc(it.id)}"><span><b>${esc(it.n)}</b><small>${esc(catById(it.c)?.nombre || 'Sin categoría')}</small></span><span class="num ${left < 0 ? 'exp' : 'mut'}">${left < 0 ? 'te pasas ' + fm(-left) : 'quedan ' + fm(left)}</span></button>`; }).join('')}</div></div>`;
+  return `<div class="pk"><div class="pkh"><b>Partidas de ${esc(ymLabel(ym))}</b><button class="tb2" data-act="ed-mode" data-v="save">Listo</button></div><div class="pkb"><button class="pi ${!E.b ? 'on' : ''}" data-act="ed-b" data-v=""><span>${E.t === 'x' ? 'Sin partida · no cuenta como presupuesto' : 'Automático · a una partida de su categoría'}</span></button>${items.map(it => { const left = r2((+it.a || 0) - (S.bspent.get(it.id) || 0)); return `<button class="pi ${String(E.b) === String(it.id) ? 'on' : ''}" data-act="ed-b" data-v="${esc(it.id)}"><span><b>${esc(it.n)}</b><small>${esc(catById(it.c)?.nombre || 'Sin categoría')}</small></span><span class="num ${left < 0 ? 'exp' : 'mut'}">${left < 0 ? 'te pasas ' + fm(-left) : 'quedan ' + fm(left)}</span></button>`; }).join('')}</div></div>`;
 }
 function paintEd(){ if(E) paintSheet(E.o, true); }
 function kp(k){
@@ -2097,7 +2147,8 @@ async function edSave(){
       /* Marca de partida elegida en el editor: viaja en la descripción
          del gasto ([[p:id]]) porque la tabla gastos no tiene columna
          de partida; al leerla, derive() la respeta y ese gasto cuenta
-         solo en su partida. Sin marca, no cuenta en ninguna. */
+         en esa partida. Sin marca, derive() lo asigna automáticamente
+         a una partida de su categoría. */
       const partG = E.b ? (S.budIdx.get(String(E.b)) || S.budIdx.get(E.b)) : null;
       const descG = partG ? (desc ? desc + ' ' : '') + `[[p:${partG.it.id}]]` : desc;
       const fila = { hogar_id: S.hogar.id, mes_id: mesRow.id, categoria_id: cat.id, semana_id: s ? s.id : null,
@@ -2249,13 +2300,17 @@ function openBItem(id){
       const r = S.budIdx.get(id); if(!r) return empty('Esta partida ya no existe', '');
       const it = r.it, sp = S.bspent.get(id) || 0, a = +it.a || 0, p = a ? sp / a : 0, left = r2(a - sp);
       const m = r.mesRow || S.meses.find(x => `${x.anio}-${pad(x.mes)}` === r.ym);
-      const deGastos = m ? delMes(S.gastos, m.id).filter(g => g.categoria_id === it.c && !g.extra).map(g => S.txs.find(t => t.gastoId === g.id)).filter(Boolean).filter(t => String(t.b) === String(it.id)) : [];
-      const marcadas = S.txs.filter(t => t.t === 'x' && t.b && String(t.b) === String(it.id));
-      const list = [...new Map([...deGastos, ...marcadas].map(t => [t.id, t])).values()].sort((a, b) => a.d < b.d ? 1 : a.d > b.d ? -1 : 0);
+      /* Lo asignado a esta partida por derive(): los gastos marcados
+         para ella y los de su categoría asignados automáticamente a
+         ella, más los traspasos sueltos marcados con ella. La marca
+         «pagada» no filtra esta lista: pagada o no, sale todo. */
+      const list = S.txs.filter(t => (t.bEff && String(t.bEff) === String(it.id)) || (t.b && String(t.b) === String(it.id)))
+                        .filter(t => !m || (t.d >= per(m.anio, m.mes - 1).s && t.d < per(m.anio, m.mes - 1).e))
+                        .sort((a, b) => a.d < b.d ? 1 : a.d > b.d ? -1 : 0);
       const pace = m ? paceOf(per(m.anio, m.mes - 1)) : 0;
       const real = S.breal.get(it.id) ?? S.breal.get(String(it.id)) ?? 0;
       const porPagar = it.pagada ? 0 : Math.max(0, r2(a - real));
-      return `<div class="ahero"><span class="mut">${esc(cap(ymLabel(r.ym)))} · ${esc(catById(it.c)?.nombre || 'Sin categoría')}${it.auto ? ' · fijo' : ''}${it.pagada ? ' · Pagada' : ''}</span><b class="num rd ${p > 1 ? 'exp' : ''}">${fe(sp)}</b><span class="mut">de ${fe(a)} · ${left >= 0 ? 'quedan ' + fe(left) : 'te pasas ' + fe(-left)}</span><span class="mut">Queda por pagar de esta partida: <b class="num">${fe(porPagar)}</b></span></div><div class="pad">${meterH(p, pace, 10)}</div><p class="note">Aquí solo aparecen y cuentan los gastos marcados con esta partida al apuntarlos: un gasto sin marcar no sale en esta ni en ninguna otra partida, solo suma en el total de su categoría. Los gastos «Extra» tampoco aparecen ni suman en ninguna partida. También cuentan los traspasos marcados con esta partida; un traspaso sin marcar no cuenta.</p><div class="pad" style="margin-top:8px"><button class="btn ${it.pagada ? 'sec' : 'pri'}" style="width:100%" data-act="bpagada" data-id="${esc(it.id)}">${it.pagada ? 'Quitar la marca de pagada' : 'Marcar como pagada'}</button></div><p class="note">Marcarla como pagada no cambia el presupuesto, ni el reparto, ni lo que se lleva cada uno a su cuenta: solo hace que su «Queda por pagar» pase a 0, aunque el ticket sea por menos de lo presupuestado. Sin marcar y sin ticket, queda por pagar su importe entero.</p><div class="pad" style="margin-top:8px"><button class="btn pri" style="width:100%" data-act="new" data-cat="${esc(it.c || '')}">Añadir un gasto a esta categoría</button></div>${list.length ? [...groupDays(list)].map(([d, l]) => dayBlock(d, l)).join('') : '<div class="empty small">Aún no hay gastos ni traspasos marcados en esta partida.</div>'}`;
+      return `<div class="ahero"><span class="mut">${esc(cap(ymLabel(r.ym)))} · ${esc(catById(it.c)?.nombre || 'Sin categoría')}${it.auto ? ' · fijo' : ''}${it.pagada ? ' · Pagada' : ''}</span><b class="num rd ${p > 1 ? 'exp' : ''}">${fe(sp)}</b><span class="mut">de ${fe(a)} · ${left >= 0 ? 'quedan ' + fe(left) : 'te pasas ' + fe(-left)}</span><span class="mut">Queda por pagar de esta partida: <b class="num">${fe(porPagar)}</b></span></div><div class="pad">${meterH(p, pace, 10)}</div><p class="note">Aquí aparecen y cuentan los gastos de esta partida: los que marcaste para ella al apuntarlos y, sin marca, los de su categoría asignados a ella automáticamente (cada gasto sale en una sola partida, nunca duplicado). Los gastos «Extra» no aparecen ni suman en ninguna partida. También cuentan los traspasos que marcaste con esta partida; un traspaso sin marcar no cuenta.</p><div class="pad" style="margin-top:8px"><button class="btn ${it.pagada ? 'sec' : 'pri'}" style="width:100%" data-act="bpagada" data-id="${esc(it.id)}">${it.pagada ? 'Quitar la marca de pagada' : 'Marcar como pagada'}</button></div><p class="note">Marcarla como pagada no cambia el presupuesto, ni el gasto de arriba, ni el reparto, ni lo que se lleva cada uno a su cuenta, y no esconde ningún gasto de esta lista: solo hace que su «Queda por pagar» pase a 0, aunque el ticket sea por menos de lo presupuestado. Sin marcar como pagada, queda por pagar su importe menos lo ya apuntado en ella.</p><div class="pad" style="margin-top:8px"><button class="btn pri" style="width:100%" data-act="new" data-cat="${esc(it.c || '')}">Añadir un gasto a esta categoría</button></div>${list.length ? [...groupDays(list)].map(([d, l]) => dayBlock(d, l)).join('') : '<div class="empty small">Aún no hay gastos ni traspasos en esta partida.</div>'}`;
     } });
 }
 function openBForm(id, preset){
