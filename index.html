@@ -487,6 +487,17 @@ function fail(e){ console.error(e); S.err = e?.message ? e.message : 'Se ha prod
 const mesActual = () => S.meses.find(x => x.anio === S.y && x.mes === S.m + 1) || null;
 const catById = id => S.categorias.find(c => c.id === id);
 const catByNom = nom => S.categorias.find(c => c.nombre.toLowerCase() === String(nom).toLowerCase());
+/** Tipo canónico de categoría: la app trabaja siempre con gasto/comida/ahorro,
+ *  pero la base de datos puede guardar otra grafía (mayúsculas, inglés…):
+ *  al leer se normaliza para que las comparaciones de la app no fallen. */
+const normTipoCat = t => {
+  const s = String(t ?? '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if(/comida|food|aliment/.test(s)) return 'comida';
+  if(/ahorr|saving/.test(s)) return 'ahorro';
+  return 'gasto';
+};
+/** ¿El error es el rechazo de la regla (check) de la base de datos? */
+const esErrorCheck = e => e?.code === '23514' || /check|constraint/i.test(e?.message || '');
 const delMes = (arr, mid) => arr.filter(x => x.mes_id === mid);
 const cuentaById = id => (S.cuentas || []).find(c => c.id === id);
 const GRUPOS = [['g-efectivo', 'Efectivo'], ['g-cuentas', 'Cuentas'], ['g-tarjetas', 'Tarjetas'], ['g-ahorros', 'Ahorros']];
@@ -834,7 +845,7 @@ async function cargarTodo(){
     sb.from('prestamos').select('*').order('alta'),
   ]);
   for(const r of [per, cat, mes, sus, pre]) if(r.error) throw r.error;
-  S.personas = per.data; S.categorias = cat.data; S.meses = mes.data; S.subs = sus.data; S.prestamos = pre.data;
+  S.personas = per.data; S.categorias = (cat.data || []).map(c => ({ ...c, tipo: normTipoCat(c.tipo) })); S.meses = mes.data; S.subs = sus.data; S.prestamos = pre.data;
   const [ing, par, sem, gas, mov] = await Promise.all([
     sb.from('ingresos').select('*'),
     sb.from('partidas').select('*').order('orden'),
@@ -1229,8 +1240,16 @@ function resView(){
   const rep = reparto(m, c.presupuesto);
   const repReal = reparto(m, c.gasto);
   const pendiente = pendienteMes(m.id);
-  const gastoCtas = (S.cuentas || []).filter(x => (x.tipo || 'corriente') !== 'ahorro');
-  const disponible = n2(sum(gastoCtas, x => S.bal[x.id] || 0));
+  /* ¿Cubro lo que queda? Lo que queda por pagar del presupuesto se paga con
+   * lo que hay en la Pluxee más lo que hay en Abanca (la cuenta corriente):
+   * cobertura = saldo Pluxee + saldo Abanca − queda por pagar. Antes se
+   * sumaban TODAS las cuentas de gasto (tarjetas, efectivo…), y ese saldo
+   * inflado daba «cubre» en verde aunque no llegara para lo que quedaba. */
+  const ctaPluxee = (S.cuentas || []).find(x => x.tipo === 'vale' || /pluxee/i.test(x.nombre || ''));
+  const ctaAbanca = (S.cuentas || []).find(x => /abanca/i.test(x.nombre || '')) || cuentaCorriente();
+  const idsPaga = new Set();
+  const saldoPaga = x => { if(!x || idsPaga.has(x.id)) return 0; idsPaga.add(x.id); return S.bal[x.id] || 0; };
+  const disponible = n2(saldoPaga(ctaPluxee) + saldoPaga(ctaAbanca));
   const cobertura = n2(disponible - pendiente);
   const conPartida = new Set(delMes(S.partidas, m.id).map(p => p.categoria_id));
   const gm = delMes(S.gastos, m.id);
@@ -1244,7 +1263,7 @@ function resView(){
   delMes(S.semanas, m.id).forEach(s => { const g = gastoSemana(s); if(+s.presupuesto > 0 && g > +s.presupuesto + .004)
     avisos.push({ l: 'warn', icon: 'alert', html: `La <b>semana ${s.numero}</b> (${s.inicio.slice(8)}–${s.fin.slice(8)}) se pasó ${fe(g - +s.presupuesto)} del presupuesto de comida` }); });
   if(c.restante < 0) avisos.push({ l: 'bad', icon: 'alert', html: `El gasto del mes supera el presupuesto en <b>${fe(-c.restante)}</b>` });
-  if(cobertura < 0) avisos.push({ l: 'bad', icon: 'alert', html: `No llega el dinero de las cuentas de gasto para lo que queda por pagar: faltan <b>${fe(-cobertura)}</b>. Recorta el presupuesto o trae dinero del ahorro` });
+  if(cobertura < 0) avisos.push({ l: 'bad', icon: 'alert', html: `Lo que queda por pagar (<b>${fe(pendiente)}</b>) supera lo que tienes entre la Pluxee y Abanca (<b>${fe(disponible)}</b>): faltan <b>${fe(-cobertura)}</b>. Recorta partidas o trae dinero del ahorro` });
 
   const csE = { tot: c.gasto, rows: c.filas.filter(f => f.gasto > 0).map(f => ({ c: f.cat?.id, v: f.gasto, p: c.gasto ? f.gasto / c.gasto : 0 })) };
   let h = `<div class="card"><div class="hero"><div><span class="sub">${year ? 'Balance del año' : 'Presupuesto del mes'}</span><b class="big num rd">${fe(c.presupuesto)}</b><span class="sub">Gastado <span class="exp num">${fm(c.gasto)}</span> · Queda <span class="num ${c.restante < 0 ? 'exp' : 'inc'}">${fm(c.restante)}</span></span><span class="sub">Ingresos del hogar <span class="inc num">${fm(rep.totalIngresos)}</span> · Desvío fuera del presupuesto <span class="num ${desvio > 0 ? 'exp' : ''}">${fm(desvio)}</span></span></div><span class="chip2 ${cobertura < 0 ? 'bad' : 'good'}">${cobertura < 0 ? 'No cubre' : 'Cubre'} lo que queda</span></div></div>`;
@@ -1903,16 +1922,30 @@ const ACT = {
   catadd: async b => {
     const o = sheetOf(b); if(!o) return;
     const nombre = (o.el.querySelector('#newCatName')?.value || '').trim();
-    const tipo = o.el.querySelector('#newCatTipo')?.value || 'gasto';
+    const tipo = normTipoCat(o.el.querySelector('#newCatTipo')?.value || 'gasto');
     if(!nombre) return toast('Ponle un nombre a la categoría');
     if(catByNom(nombre)) return toast('Ya existe una categoría con ese nombre');
     try{
       const orden = Math.max(0, ...S.categorias.map(c => Number(c.orden) || 0)) + 1;
-      const fila = { nombre, tipo, orden };
-      if(DEMO){ await insertar('categorias', { ...fila }); }
+      if(DEMO){ await insertar('categorias', { nombre, tipo, orden }); }
       else {
-        try{ await insertar('categorias', { hogar_id: S.hogar.id, ...fila }); }
-        catch(e1){ if(/hogar_id|column|schema|cache/i.test(e1?.message || '')) await insertar('categorias', { ...fila }); else throw e1; }
+        /* La regla (check) de «tipo» en Supabase no acepta necesariamente la
+         * grafía canónica de la app (gasto/comida/ahorro): si la base la
+         * rechaza, se reintenta con las demás grafías habituales hasta dar
+         * con la que la regla admite. Al leer, normTipoCat la vuelve a la
+         * canónica, así que la app funciona igual se guarde como se guarde. */
+        const variantes = [...new Set([tipo,
+          tipo.charAt(0).toUpperCase() + tipo.slice(1), tipo.toUpperCase(),
+          { gasto: 'expense', comida: 'food', ahorro: 'saving' }[tipo]])].filter(Boolean);
+        let ok = false, ultimo = null;
+        for(const t of variantes){
+          try{
+            try{ await insertar('categorias', { hogar_id: S.hogar.id, nombre, tipo: t, orden }); }
+            catch(e1){ if(/hogar_id|column|schema|cache/i.test(e1?.message || '')) await insertar('categorias', { nombre, tipo: t, orden }); else throw e1; }
+            ok = true; break;
+          }catch(e){ ultimo = e; if(!esErrorCheck(e)) throw e; }
+        }
+        if(!ok) throw ultimo;
       }
       render(true); toast(`Categoría «${nombre}» añadida`);
     }catch(e){ fail(e); }
