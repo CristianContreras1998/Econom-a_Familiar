@@ -444,8 +444,12 @@ textarea.paste{width:100%;min-height:96px;border:1px solid var(--ln);border-radi
      el buscador, el detalle de una cuenta o categoría y la copia
      de seguridad) piden la carga completa solo al abrirlas
      (asegurarTodo).
-     Tras escribir, recargar() solo refresca los meses ya
-     cargados, no todo el histórico.
+     Tras escribir, NO se recarga nada: guardar/insertar/borrar
+     aplican el cambio sobre la fila en memoria (parche*) y
+     recalculan. recargar() queda solo para casos excepcionales
+     (restaurar una copia): pide la base solo si ha cambiado y
+     refresca los meses cargados EN PARALELO (o con una sola
+     tanda de 6 consultas si son más de dos).
    · La copia de seguridad (JSON) se puede restaurar desde Más →
      Restaurar copia: reemplaza todos los datos del hogar por los
      del archivo, conservando los ids y los vínculos entre filas.
@@ -527,6 +531,7 @@ const S = {
      memoria, promesas en curso para no pedir dos veces el mismo mes
      y si ya se trajo el histórico completo. */
   loadedMes: new Set(), cargandoMes: {}, todoCargado: false, cargandoTodo: null,
+  baseCargada: false, cargandoBase: null,
   /* vista, como en Mis Finanzas */
   tab: 'tx', txv: 'day', st: 'res', sm: 'm', stype: 'e',
   y: 2026, m: 0, cal: null, nwr: 24, nwm: 't',
@@ -1089,7 +1094,7 @@ function demoCargar(){
   S.prestamos = []; S.movs = [];
   S.miCats = []; S.miPartidas = []; S.faltaMio = false; S.faltaCuentas = false;
   /* en demo todo vive ya en memoria: no hay nada perezoso que pedir */
-  S.loadedMes = new Set(S.meses.map(m => m.id)); S.cargandoMes = {}; S.todoCargado = true;
+  S.loadedMes = new Set(S.meses.map(m => m.id)); S.cargandoMes = {}; S.todoCargado = true; S.baseCargada = true;
 }
 const DEMO_TABLAS = { meses: 'meses', partidas: 'partidas', ingresos: 'ingresos', gastos: 'gastos', semanas: 'semanas',
   cuentas: 'cuentas', movimientos: 'movsCta', prestamo_movimientos: 'movs', suscripciones: 'subs', prestamos: 'prestamos',
@@ -1108,29 +1113,43 @@ const rangoMes = mr => { const ini = iso(mr.anio, mr.mes, 1);
   const fin = mr.mes === 12 ? iso(mr.anio + 1, 1, 1) : iso(mr.anio, mr.mes + 1, 1); return { ini, fin }; };
 const sinMes = (arr, mid) => (arr || []).filter(x => x.mes_id !== mid);
 const sinRango = (arr, ini, fin) => (arr || []).filter(x => !(String(x.fecha || '') >= ini && String(x.fecha || '') < fin));
-async function cargarBase(){
-  const sb = S.sb;
-  const { data: hogares, error: e1 } = await sb.from('hogares').select('*').limit(1);
-  if(e1) throw e1;
-  S.hogar = hogares?.[0] || null;
-  if(!S.hogar) return;
-  const [per, cat, mes, sus, pre, cta, mca, mpa] = await Promise.all([
-    sb.from('personas').select('*').order('orden'),
-    sb.from('categorias').select('*').order('orden'),
-    sb.from('meses').select('*').order('anio').order('mes'),
-    sb.from('suscripciones').select('*').order('nombre'),
-    sb.from('prestamos').select('*').order('alta'),
-    sb.from('cuentas').select('*').order('orden').order('id'),
-    sb.from('mi_categorias').select('*').order('orden'),
-    sb.from('mi_partidas').select('*').order('orden').order('id'),
-  ]);
-  for(const r of [per, cat, mes, sus, pre]) if(r.error) throw r.error;
-  S.personas = per.data; S.categorias = (cat.data || []).map(c => ({ ...c, tipo: normTipoCat(c.tipo) })); S.meses = mes.data; S.subs = sus.data; S.prestamos = pre.data;
-  S.cuentas = cta.error ? [] : cta.data;
-  S.faltaCuentas = !!cta.error;
-  S.miCats = mca.error ? [] : mca.data;
-  S.miPartidas = mpa.error ? [] : mpa.data;
-  S.faltaMio = !!(mca.error || mpa.error);
+async function cargarBase(force){
+  if(DEMO) return;
+  /* La base (hogar, personas, categorías, lista de meses, cuentas…)
+     solo se pide UNA vez: mientras no cambie, las llamadas
+     siguientes salen de memoria. Las escrituras de tablas de la
+     base (categorías, cuentas, meses…) se parchean en memoria al
+     guardar, así que la caché no queda desactualizada por ellas.
+     Dos llamadas a la vez comparten la misma promesa. */
+  if(S.baseCargada && !force) return;
+  if(S.cargandoBase) return S.cargandoBase;
+  const p = (async () => {
+    const sb = S.sb;
+    const { data: hogares, error: e1 } = await sb.from('hogares').select('*').limit(1);
+    if(e1) throw e1;
+    S.hogar = hogares?.[0] || null;
+    if(!S.hogar) return;
+    const [per, cat, mes, sus, pre, cta, mca, mpa] = await Promise.all([
+      sb.from('personas').select('*').order('orden'),
+      sb.from('categorias').select('*').order('orden'),
+      sb.from('meses').select('*').order('anio').order('mes'),
+      sb.from('suscripciones').select('*').order('nombre'),
+      sb.from('prestamos').select('*').order('alta'),
+      sb.from('cuentas').select('*').order('orden').order('id'),
+      sb.from('mi_categorias').select('*').order('orden'),
+      sb.from('mi_partidas').select('*').order('orden').order('id'),
+    ]);
+    for(const r of [per, cat, mes, sus, pre]) if(r.error) throw r.error;
+    S.personas = per.data; S.categorias = (cat.data || []).map(c => ({ ...c, tipo: normTipoCat(c.tipo) })); S.meses = mes.data; S.subs = sus.data; S.prestamos = pre.data;
+    S.cuentas = cta.error ? [] : cta.data;
+    S.faltaCuentas = !!cta.error;
+    S.miCats = mca.error ? [] : mca.data;
+    S.miPartidas = mpa.error ? [] : mpa.data;
+    S.faltaMio = !!(mca.error || mpa.error);
+    S.baseCargada = true;
+  })();
+  S.cargandoBase = p;
+  try{ await p; } finally { if(S.cargandoBase === p) S.cargandoBase = null; }
 }
 async function cargarMes(mr, force){
   if(DEMO || !mr) return;
@@ -1175,6 +1194,7 @@ async function cargarInicial(){
    todo el histórico y la copia de seguridad/restauración. */
 async function cargarTodo(){
   if(DEMO){ S.todoCargado = true; return; }
+  if(S.todoCargado) return;
   await cargarBase();
   if(!S.hogar) return;
   const sb = S.sb;
@@ -1209,6 +1229,19 @@ const resumenConSaldos = () => S.tab === 'st' && S.st === 'res' && S.sm === 'm';
    Con promesa en curso compartida: dos peticiones a la vez (p. ej.
    el toque en la pestaña y el repintado del Resumen) no descargan
    el histórico dos veces. */
+/* Precarga silenciosa de los meses vecinos del actual tras el
+   arranque (en segundo plano, sin bloquear nada): así las flechas
+   de mes suelen encontrar el mes ya en memoria y no se espera. */
+function prefetchVecinos(){
+  if(DEMO || !S.hogar) return;
+  const hoy = new Date();
+  for(const d of [-1, 1]){
+    let m = hoy.getMonth() + d, y = hoy.getFullYear();
+    if(m < 0){ m = 11; y--; } if(m > 11){ m = 0; y++; }
+    const mr = S.meses.find(x => x.anio === y && x.mes === m + 1);
+    if(mr && !S.loadedMes.has(mr.id)) cargarMes(mr).then(() => derive()).catch(() => {});
+  }
+}
 async function asegurarTodo(){
   if(DEMO || S.todoCargado) return;
   if(S.cargandoTodo) return S.cargandoTodo;
@@ -1218,18 +1251,78 @@ async function asegurarTodo(){
 }
 /* Tras escribir: refresca la base y SOLO los meses ya cargados
    (más el visible), sin volver a traer todo el histórico. */
-async function recargar(){
+async function recargar(opts){
   if(DEMO){ derive(); return; }
+  const forceBase = !!(opts && opts.forceBase);
+  if(opts && opts.todo){
+    await cargarBase(forceBase);
+    S.todoCargado = false;
+    await cargarTodo();
+    derive(); return;
+  }
   const ids = new Set(S.loadedMes);
   const cur = mesActual(); if(cur) ids.add(cur.id);
-  await cargarBase();
+  await cargarBase(forceBase);
   S.loadedMes = new Set([...ids].filter(id => S.meses.some(m => m.id === id)));
-  for(const id of S.loadedMes){
-    const mr = S.meses.find(m => m.id === id);
-    if(mr) await cargarMes(mr, true);
+  if(S.loadedMes.size > 2){
+    /* Con más de dos meses cargados sale más barato refrescar con
+       UNA tanda de 6 consultas en paralelo que 6 por mes. */
+    S.todoCargado = false;
+    await cargarTodo();
+    derive(); return;
   }
+  /* Los meses se refrescan EN PARALELO, no uno detrás de otro. */
+  await Promise.all([...S.loadedMes].map(id => {
+    const mr = S.meses.find(m => m.id === id);
+    return mr ? cargarMes(mr, true) : Promise.resolve();
+  }));
   if(S.loadedMes.size && S.loadedMes.size >= S.meses.length) S.todoCargado = true;
   derive();
+}
+
+/* ---------- parche en memoria tras escribir ----------
+   Cada escritura confirmada por Supabase se aplica al momento sobre
+   la fila que ya vive en memoria (o se añade/quita), sin recargar
+   ni la base ni ningún mes. Solo se añade una fila si pertenece a
+   un mes ya cargado (o a una tabla de la base): lo de un mes no
+   cargado ya se traerá cuando se navegue a él. */
+const TABLAS_MES = new Set(['partidas', 'ingresos', 'semanas', 'gastos']);
+const TABLAS_FECHA = new Set(['movimientos', 'prestamo_movimientos']);
+function filaVisible(tabla, fila){
+  if(TABLAS_MES.has(tabla)) return fila.mes_id == null || S.todoCargado || S.loadedMes.has(fila.mes_id);
+  if(TABLAS_FECHA.has(tabla)){
+    if(S.todoCargado) return true;
+    const f = String(fila.fecha || '');
+    if(!f) return true;
+    return S.meses.some(mr => { if(!S.loadedMes.has(mr.id)) return false; const r = rangoMes(mr); return f >= r.ini && f < r.fin; });
+  }
+  return true;
+}
+function parcheInsertar(tabla, fila){
+  const key = DEMO_TABLAS[tabla]; if(!key || !fila || fila.id == null) return;
+  const arr = S[key]; if(!Array.isArray(arr)) return;
+  const copia = tabla === 'categorias' ? { ...fila, tipo: normTipoCat(fila.tipo) } : { ...fila };
+  const i = arr.findIndex(x => String(x.id) === String(copia.id));
+  if(i >= 0){ arr[i] = { ...arr[i], ...copia }; return; }
+  if(!filaVisible(tabla, copia)) return;
+  arr.push(copia);
+  if(tabla === 'meses'){ S.meses.sort((a, b) => a.anio - b.anio || a.mes - b.mes); S.loadedMes.add(copia.id); }
+  if(tabla === 'categorias') S.categorias.sort((a, b) => (a.orden ?? 0) - (b.orden ?? 0));
+}
+function parcheActualizar(tabla, fila, pk = 'id'){
+  const key = DEMO_TABLAS[tabla]; if(!key || !fila) return;
+  const arr = S[key]; if(!Array.isArray(arr)) return;
+  const i = arr.findIndex(x => String(x[pk]) === String(fila[pk]));
+  if(i < 0){ parcheInsertar(tabla, fila); return; }
+  const copia = tabla === 'categorias' && fila.tipo != null ? { ...fila, tipo: normTipoCat(fila.tipo) } : fila;
+  Object.assign(arr[i], copia);
+}
+function parcheBorrar(tabla, id){
+  const key = DEMO_TABLAS[tabla]; if(!key) return;
+  const arr = S[key]; if(!Array.isArray(arr)) return;
+  const i = arr.findIndex(x => String(x.id) === String(id));
+  if(i >= 0) arr.splice(i, 1);
+  if(tabla === 'meses') for(const x of [...S.loadedMes]) if(String(x) === String(id)) S.loadedMes.delete(x);
 }
 
 /* escritura (Supabase o memoria en demo) */
@@ -1242,7 +1335,8 @@ async function guardar(tabla, fila, pk = 'id'){
   }
   const { error } = await S.sb.from(tabla).update(fila).eq(pk, fila[pk]);
   if(error) throw error;
-  await recargar();
+  parcheActualizar(tabla, fila, pk);
+  derive();
 }
 async function insertar(tabla, filas){
   if(DEMO){
@@ -1252,7 +1346,8 @@ async function insertar(tabla, filas){
   }
   const { data, error } = await S.sb.from(tabla).insert(filas).select();
   if(error) throw error;
-  await recargar();
+  (data || []).forEach(f => parcheInsertar(tabla, f));
+  derive();
   return data;
 }
 async function borrar(tabla, id){
@@ -1263,7 +1358,8 @@ async function borrar(tabla, id){
   }
   const { error } = await S.sb.from(tabla).delete().eq('id', id);
   if(error) throw error;
-  await recargar();
+  parcheBorrar(tabla, id);
+  derive();
 }
 /* Restaurar una fila borrada con su id original (para Deshacer). */
 async function restaurar(tabla, fila){
@@ -1275,7 +1371,8 @@ async function restaurar(tabla, fila){
   }
   const { error } = await S.sb.from(tabla).insert(fila);
   if(error) throw error;
-  await recargar();
+  parcheInsertar(tabla, fila);
+  derive();
 }
 function descargar(nombre, contenido, tipo){
   const a = document.createElement('a');
@@ -1317,6 +1414,10 @@ async function restaurarCopia(datos){
   }
   const opcionales = new Set(['cuentas', 'movimientos', 'mi_categorias', 'mi_partidas']);
   const avisos = [];
+  /* Esta función escribe directo en la base, fuera de los parches:
+     las cachés de base e histórico dejan de ser fiables y el
+     recargar posterior a la restauración debe pedirlo todo. */
+  S.baseCargada = false; S.todoCargado = false;
   const borrarActual = async (tabla, actuales) => {
     const ids = (actuales || []).map(x => x.id).filter(x => x != null);
     if(!ids.length) return;
@@ -1373,7 +1474,8 @@ async function nuevoGasto(fila){
     r = await S.sb.from('gastos').insert(basico).select().single();
   }
   if(r.error) throw r.error;
-  await recargar();
+  parcheInsertar('gastos', r.data);
+  derive();
   return r.data;
 }
 async function generarSemanas(m, presComida, rehacer = true, conservarManuales = true){
@@ -1409,41 +1511,52 @@ async function generarSemanas(m, presComida, rehacer = true, conservarManuales =
     });
     derive(); return;
   }
+  /* Reasignar un gasto a su semana: una sola petición por gasto,
+     lanzadas en paralelo, y el cambio aplicado en memoria. */
+  const aplicarCambiosSemana = async semFinal => {
+    const cambios = delMes(S.gastos, m.id).filter(g => esComida(g)).map(g => {
+      const s = semanaDe(g.fecha, semFinal); return s && String(g.semana_id) !== String(s.id) ? { g, semana_id: s.id } : null;
+    }).filter(Boolean);
+    await Promise.all(cambios.map(c => (async () => {
+      const { error } = await S.sb.from('gastos').update({ semana_id: c.semana_id }).eq('id', c.g.id);
+      if(error) throw error;
+      c.g.semana_id = c.semana_id;
+    })()));
+  };
   if(rehacer && existentes.length === filas.length){
     /* Mismo número de semanas: se actualiza cada fila existente en
        sitio (sin borrar), así los gastos conservan su semana_id y
-       una regeneración a medias no deja nada huérfano. */
+       una regeneración a medias no deja nada huérfano. Las
+       actualizaciones van EN PARALELO y se parchean en memoria. */
     const ord = existentes.slice().sort((a,b)=>a.numero-b.numero);
-    for(let i = 0; i < ord.length; i++){
+    await Promise.all(ord.map((ex, i) => (async () => {
       const f = filas[i];
-      const { error } = await S.sb.from('semanas').update({ inicio: f.inicio, fin: f.fin, presupuesto: f.presupuesto, manual: f.manual }).eq('id', ord[i].id);
+      const { error } = await S.sb.from('semanas').update({ inicio: f.inicio, fin: f.fin, presupuesto: f.presupuesto, manual: f.manual }).eq('id', ex.id);
       if(error) throw error;
-    }
-    await recargar();
+      Object.assign(ex, { inicio: f.inicio, fin: f.fin, presupuesto: f.presupuesto, manual: f.manual });
+    })()));
   } else {
     /* Número distinto: primero se insertan las nuevas y solo después
        se borran las viejas, reasignando antes los gastos, para que
-       ningún gasto quede apuntando a una semana borrada. */
+       ningún gasto quede apuntando a una semana borrada. Todo con
+       los datos que devuelve la propia inserción, sin recargar. */
     const viejas = existentes.map(s => s.id);
-    const r = await S.sb.from('semanas').insert(filas);
+    const r = await S.sb.from('semanas').insert(filas).select();
     if(r.error) throw r.error;
-    await recargar();
-    const semNuevas = delMes(S.semanas, m.id).filter(s => !viejas.includes(s.id));
-    const semFinal = semNuevas.length ? semNuevas : delMes(S.semanas, m.id);
-    const cambios = delMes(S.gastos, m.id).filter(g => esComida(g)).map(g => {
-      const s = semanaDe(g.fecha, semFinal); return s && g.semana_id !== s.id ? { id: g.id, semana_id: s.id } : null;
-    }).filter(Boolean);
-    for(const c of cambios) await S.sb.from('gastos').update({ semana_id: c.semana_id }).eq('id', c.id);
-    if(viejas.length) await S.sb.from('semanas').delete().in('id', viejas);
-    await recargar();
+    const semNuevas = r.data || [];
+    if(!semNuevas.length){ await recargar(); return; }
+    S.semanas = S.semanas.filter(s => s.mes_id !== m.id);
+    semNuevas.forEach(s => S.semanas.push(s));
+    await aplicarCambiosSemana(semNuevas);
+    if(viejas.length){
+      const { error } = await S.sb.from('semanas').delete().in('id', viejas);
+      if(error) throw error;
+    }
+    derive();
     return;
   }
-  const sem = delMes(S.semanas, m.id);
-  const cambios = delMes(S.gastos, m.id).filter(g => esComida(g)).map(g => {
-    const s = semanaDe(g.fecha, sem); return s && g.semana_id !== s.id ? { id: g.id, semana_id: s.id } : null;
-  }).filter(Boolean);
-  for(const c of cambios) await S.sb.from('gastos').update({ semana_id: c.semana_id }).eq('id', c.id);
-  if(cambios.length) await recargar();
+  await aplicarCambiosSemana(delMes(S.semanas, m.id));
+  derive();
 }
 /* La partida mensual de Comida se pone en el total de las semanas,
    para que el mes y las semanas nunca dejen de cuadrar. Lo usan
@@ -1477,8 +1590,8 @@ async function volcarSubs(m){
     else S.partidas.push({ id: demoSeq++, mes_id: m.id, categoria_id: cat.id, etiqueta: 'SUSCRIPCIONES', importe: total, auto_gastado: true, orden: 50 });
     derive(); return;
   }
-  if(ex) await S.sb.from('partidas').update({ importe: total }).eq('id', ex.id);
-  else await S.sb.from('partidas').insert({ mes_id: m.id, categoria_id: cat.id, etiqueta: 'SUSCRIPCIONES', importe: total, auto_gastado: true, orden: 50 });
+  if(ex) await guardar('partidas', { id: ex.id, importe: total }, 'id');
+  else await insertar('partidas', { mes_id: m.id, categoria_id: cat.id, etiqueta: 'SUSCRIPCIONES', importe: total, auto_gastado: true, orden: 50 });
 }
 function mesPrevio(y, m){
   let py = y, pm = m - 1; if(pm < 1){ pm = 12; py--; }
@@ -1499,10 +1612,12 @@ async function crearMes(copiar){
       const r = await S.sb.from('meses').insert({ hogar_id: S.hogar.id, anio: S.y, mes: S.m + 1,
         modo_reparto: prev ? prev.modo_reparto : 'proporcional', porcentaje: prev ? prev.porcentaje : null }).select().single();
       if(r.error) throw r.error;
-      await cargarBase();
-      m = mesActual();
-      /* el mes nuevo queda marcado como cargado (nace vacío) para
-         que los refrescos tras escribir lo incluyan */
+      m = r.data || null;
+      if(m && !S.meses.some(x => String(x.id) === String(m.id))){
+        S.meses.push(m); S.meses.sort((a, b) => a.anio - b.anio || a.mes - b.mes);
+      }
+      if(!m) m = mesActual();
+      /* el mes nuevo queda marcado como cargado (nace vacío) */
       if(m) S.loadedMes.add(m.id);
     }
     if(copiar && prev && m){
@@ -1513,11 +1628,9 @@ async function crearMes(copiar){
     }
     const mm = DEMO ? m : mesActual();
     if(copiar) await volcarSubs(mm);
-    if(!DEMO) await recargar();
     const catComida = catByNom('Comida');
     const pres = n2(sum(delMes(S.partidas, mm.id).filter(p => p.categoria_id === catComida?.id), p => p.importe));
     await generarSemanas(mm, pres, false);
-    if(!DEMO) await recargar();
     derive(); render();
     toast('Mes creado');
   }catch(e){ fail(e); }
@@ -2567,7 +2680,7 @@ const ACT = {
         let dest = S.meses.find(x => x.anio === py && x.mes === pm);
         if(!dest){
           if(DEMO){ dest = { id: demoSeq++, hogar_id: S.hogar.id, anio: py, mes: pm, modo_reparto: m.modo_reparto, porcentaje: m.porcentaje }; S.meses.push(dest); }
-          else { const r = await S.sb.from('meses').insert({ hogar_id: S.hogar.id, anio: py, mes: pm, modo_reparto: m.modo_reparto, porcentaje: m.porcentaje }).select().single(); if(r.error) throw r.error; await cargarBase(); dest = S.meses.find(x => x.anio === py && x.mes === pm); if(dest) S.loadedMes.add(dest.id); }
+          else { const r = await S.sb.from('meses').insert({ hogar_id: S.hogar.id, anio: py, mes: pm, modo_reparto: m.modo_reparto, porcentaje: m.porcentaje }).select().single(); if(r.error) throw r.error; dest = r.data || S.meses.find(x => x.anio === py && x.mes === pm); if(dest && !S.meses.some(x => String(x.id) === String(dest.id))){ S.meses.push(dest); S.meses.sort((a, b) => a.anio - b.anio || a.mes - b.mes); } if(dest) S.loadedMes.add(dest.id); }
         }
         await copiarPartidasDe(m, dest);
         toast('Presupuesto copiado a ' + MES[pm - 1]);
@@ -2604,10 +2717,17 @@ const ACT = {
         } else {
           const r = await S.sb.from('meses').delete().eq('id', m.id);
           if(r.error) throw r.error;
-          /* el mes borrado sale del conjunto cargado y se refresca
-             solo lo demás que ya estuviera en memoria */
+          /* El mes y sus datos salen de memoria directamente (con
+             los movimientos vinculados a sus gastos, que en la
+             base caen en cascada), sin recargar nada más. */
           S.loadedMes.delete(m.id);
-          await recargar();
+          S.meses = S.meses.filter(x => x.id !== m.id);
+          S.partidas = S.partidas.filter(x => x.mes_id !== m.id);
+          S.ingresos = S.ingresos.filter(x => x.mes_id !== m.id);
+          S.semanas = S.semanas.filter(x => x.mes_id !== m.id);
+          S.gastos = S.gastos.filter(x => x.mes_id !== m.id);
+          S.movsCta = (S.movsCta || []).filter(mv => !(mv.gasto_id != null && idsGastos.has(String(mv.gasto_id))));
+          derive();
         }
         render();
         toast('Mes borrado', async () => {
@@ -2628,8 +2748,9 @@ const ACT = {
               for(const x of snap.movimientos){
                 const { error } = await S.sb.from('movimientos').upsert(x);
                 if(error) throw error;
+                parcheInsertar('movimientos', x);
               }
-              if(snap.movimientos.length) await recargar();
+              derive();
             }
             render(); toast('Mes restaurado');
           }catch(e){ fail(e); }
@@ -2675,7 +2796,7 @@ const ACT = {
              filas viejas sin borrar en la base */
           await asegurarTodo();
           const avisos = await restaurarCopia(datos);
-          if(!DEMO) await recargar(); else derive();
+          if(!DEMO) await recargar({ forceBase: true, todo: true }); else derive();
           render();
           toast(avisos && avisos.length ? `Copia restaurada (sin tocar: ${avisos.join(', ')})` : 'Copia de seguridad restaurada');
         }catch(e){ fail(e); }
@@ -2885,14 +3006,14 @@ const ACT = {
     try{
       const sem = delMes(S.semanas, m.id);
       if(!sem.length) return toast('Genera primero las semanas del mes');
-      for(const s of sem){
+      await Promise.all(sem.map(s => {
         const dias = Math.round((pd(s.fin) - pd(s.inicio)) / 864e5) + 1;
-        await guardar('semanas', { id: s.id, presupuesto: n2(v * dias / 7), manual: true }, 'id');
-      }
+        return guardar('semanas', { id: s.id, presupuesto: n2(v * dias / 7), manual: true }, 'id');
+      }));
       /* La partida mensual de Comida se actualiza al nuevo total, para
          que el mes y las semanas nunca dejen de cuadrar. */
       const asignado = await ajustarPartidaComida(m);
-      if(!DEMO) await recargar(); else derive();
+      derive();
       render(); toast(`Semanal aplicado: ${fe(v)}/semana · partida mensual de comida ahora ${fe(asignado)}`);
     }catch(e){ fail(e); }
   },
@@ -2908,7 +3029,6 @@ const ACT = {
          las semanas: antes no se tocaba y el mes descuadraba de las
          semanas sin avisar. */
       const asignado = m ? await ajustarPartidaComida(m) : null;
-      if(!DEMO) await recargar();
       closeSheet(o); render(true);
       toast(asignado != null ? `Semana actualizada · la partida mensual de comida queda en ${fe(asignado)}` : 'Presupuesto de la semana actualizado');
     }catch(e){ fail(e); }
@@ -3026,6 +3146,7 @@ async function arrancarApp(){
   const hoy = new Date();
   S.y = hoy.getFullYear(); S.m = hoy.getMonth();
   render();
+  setTimeout(prefetchVecinos, 1200);
 }
 async function init(){
   if(DEMO){
